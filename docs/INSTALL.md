@@ -4,7 +4,7 @@
 
 需要 Windows、Python 3.10+，以及支持本地插件的 Codex / ChatGPT Work 客户端。安装器会自动查找客户端附带或单独安装的 Codex CLI，无需手动配置 PATH。
 
-1. 下载 [发行安装包](https://github.com/mango6i/codex-task-resume/releases) `codex-task-resume-1.0.zip`。
+1. 下载[最新安装包](https://github.com/mango6i/codex-task-resume/raw/refs/heads/main/downloads/codex-task-resume-1.0.zip)与[SHA-256 校验文件](https://github.com/mango6i/codex-task-resume/blob/main/downloads/SHA256SUMS.txt)。当前最新包在仓库下载目录；历史 Releases 附件暂未同步此次更新。
 2. 解压到普通本地目录，完全退出客户端。
 3. 运行包内 `install.cmd`，等待成功后重新打开客户端。
 4. 打开插件详情的 **设置 → 统一管理 → 管理 Codex 任务续接**，或应用入口 **Codex 任务续接 · 管理**。

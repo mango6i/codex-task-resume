@@ -56,7 +56,7 @@ Windows 本地 Codex / ChatGPT Work 的任务续接管理插件。
 
 ## 安装
 
-下载 `codex-task-resume-1.0.zip` 与 `SHA256SUMS.txt`。确认已有 Python 3.10+，并至少启动过一次 Codex 客户端；解压后完全退出客户端，运行 `install.cmd`，成功后重开客户端。也可以使用包内的本地助手安装提示词。已有设置与运行记录保留。
+从[仓库下载目录](https://github.com/mango6i/codex-task-resume/tree/main/downloads)获取 `codex-task-resume-1.0.zip` 与 `SHA256SUMS.txt`。历史 Releases 附件暂未同步此次更新，以仓库最新包和校验文件为准。确认已有 Python 3.10+，并至少启动过一次 Codex 客户端；解压后完全退出客户端，运行 `install.cmd`，成功后重开客户端。也可以使用包内的本地助手安装提示词。已有设置与运行记录保留。
 
 [中文使用说明](https://github.com/mango6i/codex-task-resume/blob/main/README.md) · [English](https://github.com/mango6i/codex-task-resume/blob/main/README_EN.md)
 

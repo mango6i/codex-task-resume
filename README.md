@@ -7,7 +7,7 @@
 
 适用于 Windows 本地 Codex / ChatGPT Work。支持自定义额度阈值、等待时间和续接提示词，以及本地对话选择。
 
-[下载安装包](https://github.com/mango6i/codex-task-resume/releases) · [安装指南](docs/INSTALL.md) · [让 GPT 帮你安装](docs/INSTALL_WITH_CODEX.md) · [反馈问题](https://github.com/mango6i/codex-task-resume/issues)
+[下载最新安装包](https://github.com/mango6i/codex-task-resume/raw/refs/heads/main/downloads/codex-task-resume-1.0.zip) · [SHA-256 校验](downloads/SHA256SUMS.txt) · [安装指南](docs/INSTALL.md) · [让 GPT 帮你安装](docs/INSTALL_WITH_CODEX.md) · [反馈问题](https://github.com/mango6i/codex-task-resume/issues)
 
 版本 **1.0 · 预览版** · 作者 [果果](https://github.com/mango6i) · [MIT License](LICENSE)
 
@@ -62,7 +62,7 @@
 
 需要 **Windows、Python 3.10+**，以及支持本地插件的 Codex / ChatGPT Work 客户端。安装器会自动查找客户端附带或单独安装的 Codex CLI，无需手动修改 PATH。
 
-1. 从 [Releases](https://github.com/mango6i/codex-task-resume/releases) 下载 `codex-task-resume-1.0.zip` 并解压。
+1. 从[仓库下载目录](downloads/)下载 `codex-task-resume-1.0.zip` 和 `SHA256SUMS.txt`，校验后解压。最新包与本页更新说明一致；[历史 Releases](https://github.com/mango6i/codex-task-resume/releases) 暂未同步此次附件。
 2. 完全退出客户端，运行解压目录中的 `install.cmd`。
 3. 安装成功后重新打开客户端。
 4. 在插件详情的 **设置 → 统一管理** 中点击 **管理 Codex 任务续接**，或使用应用入口 **Codex 任务续接 · 管理**。

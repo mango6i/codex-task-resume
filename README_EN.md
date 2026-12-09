@@ -7,7 +7,7 @@
 
 For local Codex / ChatGPT Work on Windows. Configure quota thresholds, reset delays and continuation prompts, and select local target chats.
 
-[Download](https://github.com/mango6i/codex-task-resume/releases) · [Installation guide (Chinese)](docs/INSTALL.md) · [Install with an assistant](docs/INSTALL_WITH_CODEX.md#english) · [Report an issue](https://github.com/mango6i/codex-task-resume/issues)
+[Latest package](https://github.com/mango6i/codex-task-resume/raw/refs/heads/main/downloads/codex-task-resume-1.0.zip) · [SHA-256 checksums](downloads/SHA256SUMS.txt) · [Installation guide (Chinese)](docs/INSTALL.md) · [Install with an assistant](docs/INSTALL_WITH_CODEX.md#english) · [Report an issue](https://github.com/mango6i/codex-task-resume/issues)
 
 Version **1.0 · Preview** · Author [果果](https://github.com/mango6i) · [MIT License](LICENSE)
 
@@ -63,7 +63,7 @@ These screenshots use isolated test data. Chat titles, quota values and times ar
 
 Requires **Windows, Python 3.10+**, and a Codex / ChatGPT Work client supporting local plugins. The installer locates the client's bundled or separately installed Codex CLI without requiring manual PATH changes.
 
-1. Download and extract `codex-task-resume-1.0.zip` from [Releases](https://github.com/mango6i/codex-task-resume/releases).
+1. Download `codex-task-resume-1.0.zip` and `SHA256SUMS.txt` from the [repository download directory](downloads/), verify the checksum, and extract the ZIP. Historical Releases do not yet contain this update's assets.
 2. Fully exit the client and run `install.cmd` from the extracted folder.
 3. Reopen the client after installation succeeds.
 4. Open **Settings → Management → Manage Codex Task Resume** in plugin details, or use the global **Codex Task Resume · Manage** entry. Chinese systems display the corresponding Chinese labels.
