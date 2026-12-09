@@ -12,6 +12,21 @@ import sys
 FAST_MARKER = 'Codex quota recovery fast path v1.'
 
 
+def switched_account(s, item):
+    ready = item.get('accountSwitchReadyAt')
+    return (s['settings'].get('followCurrentAccount') is True
+        and item.get('recoveryAccountSwitch') is True
+        and item.get('accountId') == s['accountId']
+        and isinstance(item.get('previousAccountId'), str)
+        and item['previousAccountId'] != s['accountId']
+        and isinstance(ready, (int, float)) and not isinstance(ready, bool)
+        and math.isfinite(ready) and ready > 0)
+
+
+def due_at(s, item):
+    return item['accountSwitchReadyAt'] if switched_account(s, item) else item['resetAt']+s['settings']['delaySeconds']
+
+
 def fast_prompt(state_path):
     """Reviewed local code orchestrates native tools inside the current model tool session."""
     def quote(value):
@@ -106,9 +121,10 @@ def _native_row(identifier, database, revision=False):
         raise ValueError('Native schedule metadata unavailable; recovery timing is not verified') from None
 
 
-def pending(s, now):
+def pending(s, now, *, include_held=False):
     scope = s.get('selection', {})
     return [i for i in s.get('queue', {}).values() if i.get('status') == 'pending'
+            and (include_held or not i.get('recoveryHold'))
             and i.get('capturePolicy') == 2 and i.get('turnId') and i.get('expiresAt', 0) >= now
             and i.get('hostId') == 'local' and i['threadId'] != s.get('controllerId')
             and i['threadId'] not in s.get('excluded', [])
@@ -121,7 +137,7 @@ def verify(s, identifier, due, now, database=None):
     items = pending(s, now)
     if not items:
         raise ValueError('No recorded low-quota work; no recovery timer authorized')
-    if items and due < min(i['resetAt']+s['settings']['delaySeconds'] for i in items):
+    if items and due < min(due_at(s, i) for i in items):
         raise ValueError('Saved delay changed; recalculate the original recovery time')
     record = native_record(identifier, database)
     if (not record or record['kind'] != 'heartbeat' or record['status'] != 'ACTIVE'
@@ -145,7 +161,7 @@ def request(s, state_path, now, database=None):
     q = s.get('lastQuota', {})
     # Recorded work below the threshold is the only scheduling authority.
     # Healthy work must never create empty model-powered recovery checks.
-    due = min(i['resetAt']+s['settings']['delaySeconds'] for i in items)
+    due = min(due_at(s, i) for i in items)
     reason = 'captured_work'
     if (q.get('accountId') == s['accountId'] and 0 <= now-q.get('observedAt', 0) <= 90
             and not q.get('allowed') and q.get('blockingReset', 0) > now):

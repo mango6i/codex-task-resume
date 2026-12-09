@@ -1,0 +1,169 @@
+"""Automatic login changes and unchanged-account overnight recovery."""
+import copy
+from pathlib import Path
+import tempfile
+import unittest
+
+import account_follow
+import hook
+import monitor
+import preferences
+import recovery_fast as fast
+import recovery_schedule
+import state as core
+from test_behavior import state, observation
+
+
+class AccountFollow(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = Path(folder.name)/'state.json'
+        s = state()
+        s['settings']['followCurrentAccount'] = True
+        core.observe(s, observation(), 1000)
+        s['runtime']['task'] = {'active': False, 'turnId': 'work-turn', 'seenAt': 1000}
+        s['queue']['uncertain'] = {'status': 'uncertain', 'token': 'never-replay'}
+        s['automationId'] = 'one-owned-check'
+        s['scheduledFor'] = 1220
+        core.atomic_write(self.path, s)
+
+    def usage(self, account='b', reset=3000, used=0):
+        u = observation(used=used, reset=reset)['usage']
+        u['accountId'] = account
+        return u
+
+    def follow(self, account='b', now=1106):
+        usage = self.usage(account)
+        account_follow.reconcile(self.path, usage, lambda: copy.deepcopy(usage), now)
+        return core.load(self.path)
+
+    def payload(self, now=1107):
+        s = core.load(self.path)
+        item = next(i for i in s['queue'].values() if i.get('status') == 'pending')
+        return {'threadId': 'task', 'windowKey': item['windowKey'], 'observedAt': now,
+            'usage': self.usage(s['accountId'], reset=1050),
+            'snapshot': {'polls': [{'thread': {'id': 'task', 'hostId': 'local', 'status': {'type': 'systemError'}},
+                'latestTurn': {'id': 'work-turn', 'status': 'failed', 'startedAt': 900,
+                    'completedAt': 1105, 'error': {'message': 'You have hit your usage limit.'}}}]}}
+
+    def test_switch_requires_two_live_reads_and_preserves_original_failure_window(self):
+        saved = self.follow()
+        self.assertEqual(saved['accountId'], 'b')
+        self.assertTrue(saved['enabled'])
+        self.assertEqual(saved['automationId'], 'one-owned-check')
+        self.assertEqual(saved['queue']['uncertain']['token'], 'never-replay')
+        item = next(i for i in saved['queue'].values() if i.get('status') == 'pending')
+        self.assertEqual(item['resetAt'], 1100)
+        self.assertEqual(item['capturedAt'], 1000)
+        self.assertEqual(recovery_schedule.due_at(saved, item), 1106)
+        self.assertEqual(saved['runtime']['task']['seenAt'], 1000)
+        self.assertEqual(len(list(self.path.parent.glob('state.before-account-rebind-*.json'))), 1)
+
+    def test_available_new_account_can_reserve_only_exact_native_quota_failure(self):
+        saved = self.follow()
+        p = self.payload()
+        obs = fast.native_observation(saved, p, 1107)
+        self.assertTrue(core.reserve(saved, obs, 'task', p['windowKey'], 1107)['accepted'])
+        self.assertFalse(core.reserve(saved, obs, 'task', p['windowKey'], 1107)['accepted'])
+
+    def test_switch_cannot_restart_completed_or_paused_or_different_turn(self):
+        for status, turn in [('completed', 'work-turn'), ('interrupted', 'work-turn'), ('failed', 'new-turn')]:
+            with self.subTest(status=status, turn=turn):
+                saved = self.follow()
+                p = self.payload()
+                p['snapshot']['polls'][0]['latestTurn'].update(status=status, id=turn)
+                obs = fast.native_observation(saved, p, 1107)
+                self.assertFalse(core.reserve(saved, obs, 'task', p['windowKey'], 1107)['accepted'])
+
+    def test_same_account_checks_never_move_original_nighttime_due(self):
+        original = self.path.read_bytes()
+        usage = self.usage('a')
+        account_follow.reconcile(self.path, usage, lambda: self.fail('No second query on same account'), 1150)
+        self.assertEqual(original, self.path.read_bytes())
+        s = core.load(self.path)
+        self.assertEqual(next(i for i in fast.plan(s, 1219))['dueAt'], 1220)
+        self.assertFalse(core.observe(s, observation(1219, 0, 3000, 'idle', 'quota_interrupted'), 1219)['due'])
+        self.assertEqual(len(core.observe(s, observation(1220, 0, 3000, 'idle', 'quota_interrupted'), 1220)['due']), 1)
+        s['settings']['delaySeconds'] = 180
+        self.assertFalse(core.observe(s, observation(1221, 0, 3000, 'idle', 'quota_interrupted'), 1221)['due'])
+        self.assertEqual(len(core.observe(s, observation(1280, 0, 3000, 'idle', 'quota_interrupted'), 1280)['due']), 1)
+
+    def test_confirmed_account_switch_allows_one_recheck_of_unavailable_target(self):
+        saved = core.load(self.path)
+        item = next(i for i in saved['queue'].values() if i.get('status') == 'pending')
+        item['recoveryHold'] = {'at': 1001, 'reason': 'No native target on previous account'}
+        core.atomic_write(self.path, saved)
+        switched = self.follow()
+        carried = next(i for i in switched['queue'].values() if i.get('status') == 'pending')
+        self.assertNotIn('recoveryHold', carried)
+        retired = next(i for i in switched['queue'].values() if i.get('exclusionReason') == 'account_rebound')
+        self.assertIn('recoveryHold', retired)
+        self.assertEqual(len(fast.plan(switched, 1107)), 1)
+        self.assertEqual(switched['queue']['uncertain']['token'], 'never-replay')
+
+    def test_unstable_or_failed_identity_preserves_binding_and_queue(self):
+        before = self.path.read_bytes()
+        with self.assertRaisesRegex(ValueError, '正在切换'):
+            account_follow.reconcile(self.path, self.usage(), lambda: self.usage('c'), 1106)
+        self.assertEqual(before, self.path.read_bytes())
+        with self.assertRaises(ValueError):
+            account_follow.reconcile(self.path, self.usage(), lambda: {}, 1106)
+        self.assertEqual(before, self.path.read_bytes())
+
+    def test_manual_off_survives_account_switch_and_old_probe_cannot_reenable(self):
+        preferences.update(self.path, {'monitoringEnabled': False}, 1104)
+        calls = []
+        monitor.tick(self.path, lambda: calls.append(True), 1105)
+        self.assertEqual(calls, [])
+        self.assertFalse(self.follow()['enabled'])
+        self.assertFalse(core.load(self.path)['monitoringRequested'])
+
+    def test_connected_worker_follows_without_creating_idle_candidates_or_timers(self):
+        s = core.load(self.path)
+        s['queue'] = {}
+        s['automationId'] = None
+        core.atomic_write(self.path, s)
+        monitor.tick(self.path, lambda: self.usage(), 1106)
+        saved = core.load(self.path)
+        self.assertEqual(saved['accountId'], 'b')
+        self.assertTrue(saved['enabled'])
+        self.assertEqual(saved['queue'], {})
+        self.assertIsNone(saved['automationId'])
+
+    def test_task_event_follows_without_fake_activity_or_wrong_thread_capture(self):
+        s = core.load(self.path)
+        s['queue'] = {}
+        core.atomic_write(self.path, s)
+        hook.handle(self.path, {'hook_event_name': 'UserPromptSubmit', 'session_id': 'task',
+            'turn_id': 'new-work', 'prompt': 'Do the work'}, lambda: self.usage(used=99), 1106)
+        saved = core.load(self.path)
+        self.assertEqual(saved['accountId'], 'b')
+        self.assertEqual(saved['runtime']['task']['turnId'], 'new-work')
+        self.assertTrue(any(i.get('turnId') == 'new-work' and i['status'] == 'pending' for i in saved['queue'].values()))
+
+    def test_switch_back_keeps_send_records_and_uses_current_live_quota(self):
+        self.follow()
+        saved = self.follow('a', 1108)
+        self.assertEqual(saved['accountId'], 'a')
+        self.assertEqual(saved['lastQuota']['accountId'], 'a')
+        self.assertEqual(saved['queue']['uncertain']['token'], 'never-replay')
+        self.assertEqual(sum(i.get('status') == 'pending' for i in saved['queue'].values()), 1)
+
+    def test_default_threshold_is_ten_and_follow_setting_is_explicitly_boolean(self):
+        p = self.path.with_name('fresh.json')
+        self.assertEqual(preferences.values(p)['threshold'], 10)
+        self.assertTrue(preferences.values(p)['followCurrentAccount'])
+        with self.assertRaises(ValueError):
+            preferences.update(self.path, {'followCurrentAccount': 'true'})
+
+    def test_return_to_bound_account_restores_only_automatic_suspension(self):
+        s = core.load(self.path)
+        s.update(enabled=False, monitoringRequested=True, authorization={'at': 900})
+        core.atomic_write(self.path, s)
+        usage = self.usage('a')
+        account_follow.reconcile(self.path, usage, lambda: self.fail('Same account'), 1106)
+        saved = core.load(self.path)
+        self.assertTrue(saved['enabled'])
+        self.assertEqual(saved['scheduledFor'], 1220)
+        self.assertEqual(next(i for i in saved['queue'].values() if i.get('status') == 'pending')['resetAt'], 1100)

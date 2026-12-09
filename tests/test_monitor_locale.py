@@ -58,7 +58,7 @@ class ConnectedMonitor(unittest.TestCase):
         monitor.tick(self.path, lambda: calls.append(True), now=1100)
         self.assertEqual(calls, [])
 
-    def test_unknown_quota_does_not_capture_and_account_change_disables(self):
+    def test_unknown_quota_does_not_capture_and_account_change_is_followed(self):
         def failed():
             raise OSError('offline')
         monitor.tick(self.path, failed, now=1000)
@@ -66,7 +66,8 @@ class ConnectedMonitor(unittest.TestCase):
         self.assertEqual(state['queue'], {})
         self.assertTrue(state['lastProbeError'])
         monitor.tick(self.path, lambda: usage(account='other'), now=1100)
-        self.assertFalse(core.load(self.path)['enabled'])
+        self.assertTrue(core.load(self.path)['enabled'])
+        self.assertEqual(core.load(self.path)['accountId'], 'other')
         self.assertEqual(core.load(self.path)['queue'], {})
 
     def test_quota_read_is_read_only_and_uses_actual_reset(self):

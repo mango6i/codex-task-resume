@@ -78,7 +78,7 @@ def native_observation(s, payload, now):
         'turnStatus': turn.get('status'), 'purpose': 'task', 'assessment': assessment,
         'stopReason': reason, 'evidence': 'The exact recorded native turn failed with an explicit usage-limit error.'}
     for item in candidates:
-        item['dueAt'] = item['resetAt']+s['settings']['delaySeconds']
+        item['dueAt'] = core.recovery_schedule.due_at(s, item)
     return {'observedAt': payload['observedAt'], 'usage': usage, 'threads': [normalized]}
 
 
@@ -86,18 +86,35 @@ def plan(s, now):
     scope = s.get('selection', {})
     selected = scope.get('threads', {})
     return [{'threadId': i['threadId'], 'windowKey': i['windowKey'],
+             'turnId': i['turnId'],
              'title': (i.get('title') if i.get('title') != i['threadId'] else None)
                       or selected.get(i['threadId'], {}).get('title'),
-             'dueAt': i['resetAt']+s['settings']['delaySeconds']}
+             'dueAt': core.recovery_schedule.due_at(s, i)}
             for i in core.recovery_schedule.pending(s, now)
             if i['threadId'] != s['controllerId'] and i['threadId'] not in s['excluded']
             and (scope.get('mode') != 'selected' or i['threadId'] in selected)] if s['enabled'] else []
 
 
+def defer(s, payload, now):
+    """Keep unreadable candidates, but stop automatically re-arming them."""
+    reason = str(payload.get('reason', 'Native target unavailable'))[:600]
+    changed = 0
+    for item in s['queue'].values():
+        if (item.get('status') == 'pending' and item.get('capturePolicy') == 2
+                and item.get('threadId') == payload['threadId']
+                and item.get('turnId') == payload['turnId']
+                and item.get('windowKey') == payload['windowKey'] and not item.get('recoveryHold')):
+            item['recoveryHold'] = {'at': now, 'reason': reason}
+            changed += 1
+    if changed:
+        core.event(s, now, 'recovery_deferred', threadId=payload['threadId'], reason=reason)
+    return {'held': changed}
+
+
 def finish(s, path, now):
     pending = core.recovery_schedule.pending(s, now)
     q = s.get('lastQuota', {})
-    early = any(i['resetAt']+s['settings']['delaySeconds'] > now for i in pending)
+    early = any(core.recovery_schedule.due_at(s, i) > now for i in pending)
     blocked = (pending and q.get('accountId') == s['accountId']
                and 0 <= now-q.get('observedAt', 0) <= 90
                and not q.get('allowed') and q.get('blockingReset', 0) > now)
@@ -133,7 +150,7 @@ def finish(s, path, now):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--state', type=Path)
-    parser.add_argument('action', choices=['bootstrap', 'read-quota', 'plan', 'reserve', 'finish', 'ack-pause', 'commit', 'ack-arm'])
+    parser.add_argument('action', choices=['bootstrap', 'read-quota', 'plan', 'reserve', 'defer', 'finish', 'ack-pause', 'commit', 'ack-arm'])
     data = parser.add_mutually_exclusive_group()
     data.add_argument('--json', default=None, help='Legacy/manual JSON input')
     data.add_argument('--payload-base64', help='ASCII transport for UTF-8 JSON; never shell-interpreted')
@@ -160,6 +177,8 @@ def main():
         elif args.action == 'reserve':
             obs = native_observation(s, payload, now)
             result = {'accepted': False} if obs is None else core.reserve(s, obs, payload['threadId'], payload['windowKey'], now)
+        elif args.action == 'defer':
+            result = defer(s, payload, now)
         elif args.action == 'commit':
             item = next((i for i in s['queue'].values() if i.get('token') == payload['token']), None)
             if not item or item.get('status') != 'reserved' or payload['outcome'] not in {'sent', 'uncertain'}:

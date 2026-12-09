@@ -92,6 +92,7 @@ async function scenario(shell, mode) {
       },
       mcp__codex_app__wait_threads: async ({targets}) => {
         assert.deepEqual(targets, [{threadId: 'fixture-work', hostId: 'local'}]);
+        if (mode === 'missing') return envelope({polls: [], errors: [{threadId: 'fixture-work', message: 'No Codex thread found for fixture-work'}]});
         const started = snapshots++ > 0;
         return envelope({polls: [{thread: {id: 'fixture-work', hostId: 'local', status: {type: started ? 'active' : 'systemError'}},
           latestTurn: {id: started ? 'new-turn' : 'captured-turn', status: started ? 'inProgress' : mode === 'completed' ? 'completed' : 'failed',
@@ -114,23 +115,31 @@ async function scenario(shell, mode) {
     const report = await run(tools, {python, script: path.join(scripts, 'recovery_fast.py'), state: saved});
     const final = JSON.parse(fs.readFileSync(saved, 'utf8')).queue.captured;
     const success = ['success', 'quota_retry', 'quota_fallback'].includes(mode);
-    const noSend = mode === 'completed' || mode === 'quota_unavailable';
+    const noSend = ['completed', 'quota_unavailable', 'missing'].includes(mode);
     assert.equal(sends, noSend ? 0 : 1, JSON.stringify(report));
-    assert.equal(final.status, success ? 'sent' : mode === 'quota_unavailable' ? 'pending' : mode);
+    assert.equal(final.status, success ? 'sent' : ['quota_unavailable','missing'].includes(mode) ? 'pending' : mode);
     assert.equal(report.sent.length, success ? 1 : 0);
-    assert.equal(report.failures.length, ['uncertain', 'quota_unavailable'].includes(mode) ? 1 : 0, JSON.stringify(report));
+    assert.equal(report.failures.length, ['uncertain', 'quota_unavailable','missing'].includes(mode) ? 1 : 0, JSON.stringify(report));
     if (success) assert.equal(report.sent[0].running, true);
     if (mode.startsWith('quota_')) assert.equal(quotaReads, 2);
     if (mode === 'quota_unavailable') {
       assert.equal(final.token, undefined, 'A failed quota read must leave the queue unreserved');
       assert.match(report.failures[0].reason, /Live quota failed after 2 read attempts:.*Could not read current usage limits/);
     }
+    if (mode === 'missing') {
+      assert.match(final.recoveryHold.reason, /No Codex thread found/);
+      const beforeReads = quotaReads;
+      const second = await run(tools, {python, script: path.join(scripts, 'recovery_fast.py'), state: saved});
+      assert.equal(quotaReads, beforeReads, 'Held targets must not be read again on the next pass');
+      assert.equal(second.failures.length, 0);
+      assert.equal(sends, 0);
+    }
   } finally { removeFixture(root); }
 }
 
 (async () => {
   for (const shell of shells) {
-    for (const mode of ['success', 'completed', 'uncertain', 'quota_retry', 'quota_unavailable', 'quota_fallback']) await scenario(shell, mode);
+    for (const mode of ['success', 'completed', 'uncertain', 'quota_retry', 'quota_unavailable', 'quota_fallback','missing']) await scenario(shell, mode);
     console.log(path.basename(shell) + ': real Unicode-path bootstrap, native quota error, exact prompt, completed skip and no uncertain retry passed.');
   }
 })().catch(error => { console.error(error); process.exitCode = 1; });

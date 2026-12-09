@@ -47,7 +47,7 @@ class Catalog(unittest.TestCase):
         self.path = Path(self.temp.name)/'state.json'
         result = subprocess.run([sys.executable, str(ROOT/'skills/quota-resume/scripts/state.py'),
             '--state', str(self.path), '--now', '900', 'init', '--account', 'a', '--controller', 'controller', '--authorized'],
-            capture_output=True, text=True)
+            capture_output=True, text=True, encoding='utf-8')
         self.assertEqual(result.returncode, 0, result.stderr)
         FakeReader.calls = []
         FakeReader.account = 'a'
@@ -102,6 +102,7 @@ class Catalog(unittest.TestCase):
         self.assertFalse(any(i['threadId'] == 'unselected' for i in core.load(self.path)['queue'].values()))
 
     def test_account_or_scope_failure_keeps_existing_selection_atomic(self):
+        preferences.update(self.path, {'followCurrentAccount': False})
         original = self.path.read_bytes()
         FakeReader.account = 'b'
         with self.assertRaises(ValueError):
@@ -201,7 +202,9 @@ class Catalog(unittest.TestCase):
             self.assertEqual(result['threshold'], 1)
             self.assertEqual(result['pendingCount'], 0)
             self.assertFalse(result['scheduled'])
-        state['queue']['example'] = {'status': 'pending'}
+        state['queue']['example'] = {'status': 'pending', 'capturePolicy': 2, 'threadId': 'task-a',
+                                    'hostId': 'local', 'turnId': 'turn', 'expiresAt': 2000000000,
+                                    'resetAt': 2000000000}
         self.assertEqual(catalog.monitor_state(state, {'remaining': 0})['phase'], 'pending_unscheduled')
         state['automationId'], state['scheduledFor'] = 'saved-record', 2000000120
         shown = catalog.monitor_state(state, {'remaining': 0})

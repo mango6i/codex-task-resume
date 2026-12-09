@@ -13,9 +13,20 @@ Version **1.0 · Preview** · Author [果果](https://github.com/mango6i) · [MI
 
 > **Before use:** a native recovery check must be scheduled in advance. If quota is exhausted before scheduling, an automatic wake is not guaranteed. A complete real exhaustion, reset, wake and send cycle remains unverified; later quota windows also need a correctly timed schedule.
 
+## December 9, 2026 update
+
+- Fix missed work events arriving during a quota query, preserving actual activity and stop timestamps. Late query results do not reactivate stopped turns.
+- Check before tools start, distinguish stale activity, and prevent duplicate delivery across quota windows and account migration copies.
+- Retain unavailable candidates with specific errors and suspend repeated wakes; distinguish detector readiness, held candidates and missing schedules.
+- Follow the signed-in account, keep 5%–10% threshold shortcuts with a 10% default, preserve the professional prompt and support earlier pinned UI resources.
+
+Validation: **154 Python tests**, native-call fixtures, and real helper execution under Windows PowerShell 5.1 and PowerShell 7. See the [release notes](docs/RELEASE-1.0.md) and [verification record](docs/VERIFICATION.md).
+
+**Unresolved:** some clients show “No hooks found” in Settings even when the local API can read this plugin's hooks. No working fix has been confirmed. API discovery does not establish visible UI or running detection. A complete unattended overnight recovery cycle also remains unverified.
+
 ## Features
 
-- **Account binding button:** click **Bind current account** after a switch. Quota and pending reset times follow that signed-in account. Settings, scope and your monitoring preference are preserved; previous state is backed up and send records are retained. A task event establishes and verifies the native timer. Binding the same account again does not postpone recovery.
+- **Follow the signed-in account:** confirm account changes with two live quota reads, keeping settings, scope and send records. Previously captured quota failures can use the new account's available quota after native task checks. With no switch, preserve the original reset plus saved delay. A native recovery wake is still required; this worker never sends or creates a model turn.
 
 - **Global settings:** configure the threshold, reset delay and multiline prompt in one place.
 - **Fast recovery:** query only recorded targets and native quota-failure flags without reading project history or scanning every chat. Completed tasks are skipped; exact saved prompts and persistent deduplication are preserved.
@@ -80,7 +91,7 @@ An established native recovery schedule runs in the background; neither the cont
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| Quota threshold | 2% | Capture below this remaining five-hour quota; range 0.01–99% |
+| Quota threshold | 10% | Capture below this remaining five-hour quota; range 0.01–99% |
 | Delay after reset | 2 minutes | Wait after the actual reset before checking; range 1–60 minutes |
 | Continuation prompt | `继续任务` | Send the exact saved text, including newlines |
 | Minimum check interval | 60 seconds | Shared throttle for service and task-event quota queries |

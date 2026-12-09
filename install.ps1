@@ -1,9 +1,10 @@
-﻿param([string]$UserRoot = $env:USERPROFILE)
+﻿param([string]$UserRoot = $env:USERPROFILE, [string]$CodexRoot = '', [string]$PythonPath = '')
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'maintenance.ps1')
 $sourceRoot = $PSScriptRoot
 $resolvedUserRoot = [IO.Path]::GetFullPath($UserRoot)
-$pluginBase = Join-Path $resolvedUserRoot '.codex\plugins'
+$pluginHome = if ($CodexRoot) { [IO.Path]::GetFullPath($CodexRoot) } else { Join-Path $resolvedUserRoot '.codex' }
+$pluginBase = Join-Path $pluginHome 'plugins'
 $pluginRoot = Join-Path $pluginBase 'task-resume-1.0.0'
 $marketPath = Join-Path $resolvedUserRoot '.agents\plugins\marketplace.json'
 $sourceManifest = Get-Content -LiteralPath (Join-Path $sourceRoot '.codex-plugin\plugin.json') -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -13,7 +14,21 @@ $null = Assert-TaskPath -Path $marketPath -Boundary (Join-Path $resolvedUserRoot
 $sourceFull = [IO.Path]::GetFullPath($sourceRoot).TrimEnd('\', '/')
 if ($sourceFull -eq $pluginRoot -or $sourceFull.StartsWith($pluginRoot + '\', [StringComparison]::OrdinalIgnoreCase)) { throw 'Run the installer from the extracted delivery folder.' }
 if ((Test-Path -LiteralPath $pluginRoot) -and -not (Test-TaskPlugin -Path $pluginRoot)) { throw 'Destination is not this plugin; no changes made.' }
-$pythonCommand = Get-Command python -ErrorAction Stop
+# Keep the previously verified interpreter when PATH changes between updates.
+# Changing this command also changes every native hook's review identity.
+$pythonChoice = $PythonPath
+$previousMcp = Join-Path $pluginRoot '.mcp.json'
+if (-not $pythonChoice -and (Test-Path -LiteralPath $previousMcp)) {
+    $null = Assert-TaskPath -Path $previousMcp -Boundary $pluginRoot
+    $previousConfig = Get-Content -LiteralPath $previousMcp -Raw -Encoding UTF8 | ConvertFrom-Json
+    $previousPython = $previousConfig.mcpServers.quota_settings.command
+    if ($previousPython -and [IO.Path]::IsPathRooted($previousPython) -and
+            (Test-Path -LiteralPath $previousPython -PathType Leaf)) {
+        $pythonChoice = $previousPython
+    }
+}
+$pythonCommand = if ($pythonChoice) { Get-Command $pythonChoice -CommandType Application -ErrorAction Stop }
+                 else { Get-Command python -ErrorAction Stop }
 & $pythonCommand.Source -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else 1)'
 if ($LASTEXITCODE -ne 0) { throw 'Python 3.10 or newer is required; previous installation preserved.' }
 $runtimeResult = & $pythonCommand.Source (Join-Path $sourceRoot 'skills\quota-resume\scripts\runtime_paths.py') --check
@@ -94,9 +109,10 @@ try {
     & $codexCommand.Source plugin add "$($sourceManifest.name)@$($market.name)" --json
     if ($LASTEXITCODE -ne 0) { throw '更新未完成。若提示拒绝访问，请完全退出客户端后重试；运行中的设置服务可能占用缓存。' }
     $null = Assert-TaskPath -Path $installedCache -Boundary $pluginBase
-    foreach ($relative in @('.codex-plugin\plugin.json', '.mcp.json', 'hooks\hooks.json', 'server\settings_mcp.py', 'server\local_catalog.py', 'server\account_binding.py',
+    foreach ($relative in @('.codex-plugin\plugin.json', '.mcp.json', 'hooks\hooks.json', 'server\settings_mcp.py', 'server\local_catalog.py', 'server\account_binding.py', 'server\hook_health.py',
             'ui\settings.html', 'ui\launcher.html', 'ui\translations.json', 'ui\manifest-en.json', 'server\i18n.py', 'server\monitor.py', 'skills\quota-resume\scripts\state.py',
             'skills\quota-resume\scripts\hook.py', 'skills\quota-resume\scripts\preferences.py',
+            'skills\quota-resume\scripts\account_follow.py',
             'skills\quota-resume\scripts\recovery_schedule.py', 'skills\quota-resume\SKILL.md',
             'skills\quota-resume\scripts\runtime_paths.py',
             'skills\quota-resume\references\orchestration.md')) {

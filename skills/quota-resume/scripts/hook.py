@@ -88,7 +88,10 @@ def read_usage(codex=None):
 
 
 def handle(path, payload, usage_provider=read_usage, now=None):
+    import account_follow
+    fixed_now = now
     now = time.time() if now is None else now
+    event_at = now
     if not path.exists():
         return None
     event_name = payload.get('hook_event_name')
@@ -118,7 +121,7 @@ def handle(path, payload, usage_provider=read_usage, now=None):
             for item in s['queue'].values():
                 if item['threadId'] == sid and item['status'] == 'pending' and item.get('turnId') != turn_id:
                     item.update(status='excluded', exclusionReason='superseded_turn')
-        elif event_name == 'PostToolUse':
+        elif event_name in {'PreToolUse', 'PostToolUse'}:
             # Async callbacks cannot resurrect a stopped or superseded turn.
             if not turn_id or previous.get('turnId') != turn_id or not previous.get('active'):
                 return None
@@ -138,7 +141,13 @@ def handle(path, payload, usage_provider=read_usage, now=None):
                         item['status'] = 'user_paused'
         elif event_name != 'SessionStart':
             return None
-        if not s['enabled']:
+        if event_name in {'UserPromptSubmit', 'PreToolUse', 'PostToolUse'}:
+            for item in s['queue'].values():
+                if (item.get('status') == 'pending' and item.get('threadId') == sid
+                        and item.get('turnId') == turn_id and item.pop('recoveryHold', None)):
+                    core.event(s, now, 'recovery_hold_released', threadId=sid)
+        if not s['enabled'] and not (s['settings'].get('followCurrentAccount')
+                and core.monitoring_requested(s) and s.get('authorization')):
             # Keep only local lifecycle bookkeeping while off. No quota query,
             # capture or arm. Stop/Interrupt tombstones prevent a delayed async
             # callback from reviving a task when monitoring is enabled again.
@@ -158,6 +167,7 @@ def handle(path, payload, usage_provider=read_usage, now=None):
     if probe_token:
         try:
             usage = usage_provider()
+            usage = account_follow.reconcile(path, usage, usage_provider, fixed_now, probe_token)
         except Exception:
             with core.locked(path):
                 s = core.load(path)
@@ -167,6 +177,9 @@ def handle(path, payload, usage_provider=read_usage, now=None):
                     core.atomic_write(path, s)
             return None
         with core.locked(path):
+            # Keep event_at as the lifecycle identity. A slow live read must
+            # assess newer events against its completion time instead.
+            now = time.time() if fixed_now is None else fixed_now
             s = core.load(path)
             if not s['enabled'] or s.get('probeToken') != probe_token:
                 return None
@@ -190,7 +203,7 @@ def handle(path, payload, usage_provider=read_usage, now=None):
                 # Capture event-observed activity, NOT invented cross-process status.
                 threads = core.runtime_threads(s, now)
                 if (stopping_activity and s['runtime'].get(sid, {}).get('turnId') == turn_id
-                        and not s['runtime'][sid].get('active') and s['runtime'][sid].get('seenAt') == now):
+                        and not s['runtime'][sid].get('active') and s['runtime'][sid].get('seenAt') == event_at):
                     snapshot = {**s, 'runtime': {sid: stopping_activity}}
                     threads += core.runtime_threads(snapshot, now)
                 core.observe(s, {'observedAt': now, 'usage': usage, 'threads': threads}, now)
@@ -199,6 +212,7 @@ def handle(path, payload, usage_provider=read_usage, now=None):
                 s['lastProbeSource'] = 'task_event'
             core.atomic_write(path, s)
     with core.locked(path):
+        now = time.time() if fixed_now is None else fixed_now
         s = core.load(path)
         if not s['enabled']:
             return None
@@ -206,7 +220,7 @@ def handle(path, payload, usage_provider=read_usage, now=None):
         pending = [i for i in s['queue'].values() if i['status'] == 'pending']
         q = s.get('lastQuota', {})
         # Fresh low-quota cache can capture a task starting within the throttle interval.
-        if ((event_name in {'UserPromptSubmit', 'PostToolUse'} or stopping_activity)
+        if ((event_name in {'UserPromptSubmit', 'PreToolUse', 'PostToolUse'} or stopping_activity)
                 and 0 <= now-q.get('observedAt', 0) <= min(90, s['settings']['checkSeconds'])
                 and q.get('remaining', 100) < s['settings']['threshold']):
             # Reuse the last *live* quota only with the same strict activity gate.
@@ -214,7 +228,7 @@ def handle(path, payload, usage_provider=read_usage, now=None):
             if fresh:
                 threads = core.runtime_threads(s, now)
                 if (stopping_activity and s['runtime'].get(sid, {}).get('turnId') == turn_id
-                        and s['runtime'][sid].get('seenAt') == now):
+                        and not s['runtime'][sid].get('active') and s['runtime'][sid].get('seenAt') == event_at):
                     threads += core.runtime_threads({**s, 'runtime': {sid: stopping_activity}}, now)
                 core.observe(s, {'observedAt': now, 'usage': fresh,
                                  'threads': threads}, now)
@@ -223,7 +237,7 @@ def handle(path, payload, usage_provider=read_usage, now=None):
             s['armRequest'] = None
         owns_candidate = any(i['threadId'] == sid and i.get('turnId') == turn_id for i in pending)
         import recovery_schedule
-        if (event_name not in {'UserPromptSubmit', 'PostToolUse'} or not owns_candidate
+        if (event_name not in {'UserPromptSubmit', 'PreToolUse', 'PostToolUse'} or not owns_candidate
                 or now < s.get('armLeaseUntil', 0) or now < s.get('nextArmAfter', 0)):
             core.atomic_write(path, s)
             return None

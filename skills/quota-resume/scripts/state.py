@@ -11,6 +11,7 @@ import uuid
 import recovery_schedule
 
 VERSION = 1
+DEFAULT_MESSAGE = "请从上次中断的位置衔接，继续完成本对话中尚未完成的工作。沿用原有目标、要求和权限，跳过已经完成的内容；对完成一半的部分，保留已有成果并继续完成。推进剩余修改及必要验证，直至达到原定完成标准，无需额外汇报结果。"
 TERMINAL = {'sent', 'reserved', 'uncertain', 'completed', 'user_paused',
             'awaiting_input', 'excluded', 'expired'}
 ASSESSMENTS = {'unknown', 'incomplete', 'quota_interrupted', 'completed',
@@ -70,10 +71,6 @@ def locked(path):
     path.parent.mkdir(parents=True, exist_ok=True)
     lockfile = path.with_name(path.name + '.lock')
     with lockfile.open('a+b') as stream:
-        stream.seek(0, os.SEEK_END)
-        if stream.tell() == 0:
-            stream.write(b'0')
-            stream.flush()
         deadline = time.monotonic() + 3
         while True:
             try:
@@ -90,6 +87,13 @@ def locked(path):
                     raise ValueError('State is busy; defer until the next event')
                 time.sleep(0.05)
         try:
+            # Windows permits locking beyond EOF. Initialize only after owning
+            # the byte range: two first writers must not flush into a range
+            # that the other process has already locked.
+            stream.seek(0, os.SEEK_END)
+            if stream.tell() == 0:
+                stream.write(b'0')
+                stream.flush()
             yield
         finally:
             stream.seek(0)
@@ -113,6 +117,8 @@ def load(path):
     cfg = s.get('settings')
     if not isinstance(cfg, dict):
         raise ValueError('Invalid saved settings')
+    if 'followCurrentAccount' in cfg and not isinstance(cfg['followCurrentAccount'], bool):
+        raise ValueError('Invalid saved account-follow setting')
     for key, lo, hi in [('threshold', .01, 99), ('delaySeconds', 60, 3600),
                         ('checkSeconds', 30, 3600), ('expiryHours', 1, 720)]:
         number(cfg.get(key), key, lo, hi)
@@ -163,7 +169,8 @@ def quota(usage, limit_id):
     return {'accountId': account, 'remaining': max(0, 100-w['used']),
             'reset': w['reset'], 'key': f'{limit_id}:{w["reset"]:.6f}'.rstrip('0').rstrip('.'),
             'allowed': usage.get('ordinaryUsageAllowed') is True
-                       and not bucket.get('spendControlReached', False)
+                       and bucket.get('spendControlReached', False) is False
+                       and bucket.get('rateLimitReachedType') is None
                        and all(x['used'] < 100 for x in windows),
             'blockingReset': max([x['reset'] for x in windows if x['used'] >= 100] or [w['reset']])}
 
@@ -211,7 +218,8 @@ def runtime_threads(s, now):
     """Only fresh, identified work turns; selection alone proves no activity."""
     return [{'id': tid, 'hostId': 'local', 'kind': 'codex', 'archived': False,
              'isSubagent': False, 'status': 'active', 'assessment': 'unknown',
-             'turnId': rt['turnId'], 'turnStartedAt': rt['startedAt'], 'purpose': 'task'}
+             'turnId': rt['turnId'], 'turnStartedAt': rt['startedAt'],
+             'activityObservedAt': rt['seenAt'], 'purpose': 'task'}
             for tid, rt in s.get('runtime', {}).items()
             if rt.get('active') and rt.get('purpose') == 'task' and rt.get('turnId')
             and isinstance(rt.get('startedAt'), (int, float))
@@ -263,6 +271,9 @@ def observe(s, obs, now, *, capture=True):
     q, threads = validate_observation(obs, s, now)
     q = canonical_quota(s, q)
     if q['accountId'] != s['accountId']:
+        if s['settings'].get('followCurrentAccount') is True:
+            return {'enabled': s['enabled'], 'due': [], 'scheduleMode': 'event',
+                    'nextWakeAt': None, 'reason': 'account_changed'}
         s.setdefault('monitoringRequested', s['enabled'])
         s['enabled'] = False
         event(s, now, 'account_changed')
@@ -282,6 +293,10 @@ def observe(s, obs, now, *, capture=True):
                 continue
             if t.get('assessment') in {'completed', 'user_paused', 'awaiting_input'}:
                 continue
+            captured_at = t.get('activityObservedAt', now)
+            if (isinstance(captured_at, bool) or not isinstance(captured_at, (int, float))
+                    or not 0 <= now-captured_at <= 90 or captured_at < started):
+                continue
             if any(item.get('threadId') == t['id'] and item.get('turnId') == t['turnId']
                    and item.get('status') in {'sent', 'reserved', 'uncertain'} for item in s['queue'].values()):
                 continue
@@ -296,7 +311,7 @@ def observe(s, obs, now, *, capture=True):
                 due = q['reset'] + settings['delaySeconds']
                 s['queue'][key] = {'threadId': t['id'], 'hostId': 'local',
                     'title': t.get('title', t['id']), 'windowKey': q['key'],
-                    'resetAt': q['reset'], 'dueAt': due, 'capturedAt': now,
+                    'resetAt': q['reset'], 'dueAt': due, 'capturedAt': captured_at,
                     'expiresAt': due + settings['expiryHours']*3600,
                     'status': 'pending', 'capturePolicy': 2, 'captureSource': 'observed_running',
                     'turnId': t['turnId'], 'turnStartedAt': started}
@@ -305,6 +320,7 @@ def observe(s, obs, now, *, capture=True):
     for key, item in s['queue'].items():
         if item['status'] != 'pending':
             continue
+        item['dueAt'] = recovery_schedule.due_at(s, item)
         if item.get('capturePolicy') != 2 or not item.get('turnId'):
             item.update(status='excluded', exclusionReason='unbound_legacy_candidate')
             changes.append({'threadId': item['threadId'], 'status': 'excluded'})
@@ -321,6 +337,16 @@ def observe(s, obs, now, *, capture=True):
             if assessment in {'completed', 'user_paused', 'awaiting_input'}:
                 item['status'] = assessment
                 changes.append({'threadId': item['threadId'], 'status': assessment})
+            elif t.get('archived') is True or t.get('isSubagent') is True:
+                item.update(status='excluded', exclusionReason='unsupported_native_target')
+                changes.append({'threadId': item['threadId'], 'status': 'excluded'})
+            elif (eligible(s, t) and t.get('status') == 'active' and q['allowed']
+                  and now >= item['dueAt'] and (q['reset'] > item['resetAt']+60
+                      or recovery_schedule.switched_account(s, item))):
+                # It is already working after recovery. Retire this old window
+                # rather than re-arming a model check on each subsequent tool.
+                item.update(status='excluded', exclusionReason='already_running_after_recovery')
+                changes.append({'threadId': item['threadId'], 'status': 'excluded'})
             elif (eligible(s, t) and t.get('status') in {'idle', 'notLoaded', 'systemError'}
                   and assessment == 'quota_interrupted' and t.get('purpose') == 'task'
                   and t.get('turnId') == item['turnId'] and t.get('turnStatus') == 'failed'
@@ -328,14 +354,16 @@ def observe(s, obs, now, *, capture=True):
                   and isinstance(t.get('turnCompletedAt'), (int, float))
                   and item['capturedAt']-5 <= t['turnCompletedAt'] <= min(now+5, item['resetAt']+120)
                   and isinstance(t.get('evidence'), str) and t['evidence'].strip()
-                  and now >= item['dueAt'] and q['reset'] > item['resetAt'] + 60
+                  and now >= item['dueAt'] and (q['reset'] > item['resetAt'] + 60
+                      or recovery_schedule.switched_account(s, item))
                   and q['allowed'] and q['remaining'] >= settings['threshold']):
                 due.append({'key': key, **item, 'message': settings['message']})
     pending = [i for i in s['queue'].values() if i['status'] == 'pending']
-    future = [i['dueAt'] for i in pending if i['dueAt'] > now]
+    actionable = recovery_schedule.pending(s, now)
+    future = [i['dueAt'] for i in actionable if i['dueAt'] > now]
     if future:
         mode, wake = 'reset', min(future)
-    elif pending and not q['allowed'] and q['blockingReset'] > now:
+    elif actionable and not q['allowed'] and q['blockingReset'] > now:
         mode, wake = 'reset', q['blockingReset'] + settings['delaySeconds']
     else:
         # No model-powered polling. Further activity will trigger local checks.
@@ -351,6 +379,16 @@ def reserve(s, obs, thread, window, now):
     if match is None:
         return {'accepted': False, **({'reason': result['reason']} if result.get('reason') else {})}
     item = s['queue'][match['key']]
+    # Duplicate captures and account migrations share one send authority per
+    # exact work turn, even when their window keys differ.
+    if any(other is not item and other.get('threadId') == thread
+           and other.get('turnId') == item.get('turnId')
+           and other.get('status') in {'sent', 'reserved', 'uncertain'}
+           for other in s['queue'].values()):
+        item.update(status='excluded', exclusionReason='duplicate_turn_delivery')
+        return {'accepted': False}
+    if item.get('recoveryHold'):
+        return {'accepted': False}
     token = uuid.uuid4().hex
     item.update(status='reserved', token=token, reservedAt=now, reservedMessage=s['settings']['message'])
     return {'accepted': True, 'token': token, 'threadId': thread, 'hostId': 'local', 'message': item['reservedMessage']}
@@ -423,9 +461,10 @@ def main():
                 if not isinstance(saved, dict):
                     raise ValueError('Invalid saved preferences')
                 cfg.update({k: v for k, v in saved.items() if k in {
-                    'threshold', 'delaySeconds', 'checkSeconds', 'expiryHours', 'message', 'limitId'}})
-            defaults = {'threshold': 2, 'delaySeconds': 120, 'checkSeconds': 60,
-                        'expiryHours': 72, 'message': '继续任务', 'limitId': args.limit_id}
+                    'threshold', 'delaySeconds', 'checkSeconds', 'expiryHours', 'message', 'limitId', 'followCurrentAccount'}})
+            defaults = {'threshold': 10, 'delaySeconds': 120, 'checkSeconds': 60,
+                        'expiryHours': 72, 'message': DEFAULT_MESSAGE, 'limitId': args.limit_id,
+                        'followCurrentAccount': True}
             for key, value in defaults.items():
                 cfg.setdefault(key, value)
             for arg, key, lo, hi in [
@@ -437,7 +476,8 @@ def main():
                 if value is not None:
                     cfg[key] = number(value, arg, lo, hi)
             if args.message_file:
-                msg = args.message_file.read_text(encoding='utf-8-sig')
+                with args.message_file.open(encoding='utf-8-sig', newline='') as stream:
+                    msg = stream.read()
                 if not msg.strip() or len(msg) > 12000:
                     raise ValueError('Continuation text must contain 1 to 12000 characters')
                 cfg['message'] = msg
@@ -449,7 +489,7 @@ def main():
             if args.delay_seconds is not None or args.expiry_hours is not None:
                 for item in s['queue'].values():
                     if item['status'] == 'pending':
-                        item['dueAt'] = item['resetAt'] + cfg['delaySeconds']
+                        item['dueAt'] = recovery_schedule.due_at(s, item)
                         item['expiresAt'] = item['dueAt'] + cfg['expiryHours'] * 3600
             s['enabled'] = previous_enabled if args.preserve_enabled_state else True
             if s['enabled'] and not previous_enabled:
@@ -478,7 +518,7 @@ def main():
                     'excluded': s['excluded'],
                     'pending': [{'key': key, **{k: item.get(k) for k in ('threadId', 'hostId', 'turnId',
                         'windowKey', 'capturePolicy', 'capturedAt', 'resetAt', 'expiresAt')},
-                        'dueAt': item['resetAt']+s['settings']['delaySeconds']}
+                        'dueAt': recovery_schedule.due_at(s, item)}
                         for key, item in s['queue'].items() if item.get('status') == 'pending']}
             elif args.command == 'arm-plan':
                 result = {'request': recovery_schedule.request(s, path, now)}

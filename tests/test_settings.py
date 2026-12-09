@@ -36,7 +36,7 @@ class Settings(unittest.TestCase):
             path = Path(td)/'state.json'
             r = settings_mcp.read_settings(path)
             self.assertEqual(set(r['schema']['properties']), set(r['values']))
-            self.assertEqual(r['values']['message'], '继续任务')
+            self.assertEqual(r['values']['message'], core.DEFAULT_MESSAGE)
             self.assertFalse(r['values']['monitoringEnabled'])
             self.assertEqual(list(Path(td).iterdir()), [])
 
@@ -90,6 +90,34 @@ class Settings(unittest.TestCase):
             self.assertEqual(r['message'], '自定义\n继续任务')
             self.assertEqual(r['delayMinutes'], 2)
             self.assertFalse(r['monitoringEnabled'])
+
+    def test_native_discovery_probe_falls_back_and_keeps_management_entry(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td)/'state.json'
+            requests = [
+                {'id': 1, 'method': 'server/discover', 'params': {'_meta': {
+                    'io.modelcontextprotocol/protocolVersion': '2026-07-28'}}},
+                {'id': 2, 'method': 'initialize', 'params': {'protocolVersion': '2025-11-25'}},
+                {'method': 'notifications/initialized'},
+                {'id': 3, 'method': 'tools/list'},
+                {'id': 4, 'method': 'tools/call', 'params': {'name': 'settings.read', 'arguments': {}}},
+                {'id': 5, 'method': 'resources/read', 'params': {'uri': settings_mcp.EDITOR_URI}}
+            ]
+            r = subprocess.run([sys.executable, '-X', 'utf8', str(ROOT/'server/settings_mcp.py'),
+                                '--state', str(path)],
+                input='\n'.join(json.dumps(x) for x in requests)+'\n',
+                capture_output=True, text=True, encoding='utf-8', timeout=10)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            replies = [json.loads(x) for x in r.stdout.splitlines()]
+            self.assertEqual(len(replies), 5)
+            self.assertEqual(replies[0]['error']['code'], -32601)
+            self.assertEqual(replies[1]['result']['protocolVersion'], '2025-11-25')
+            self.assertNotIn('resultType', replies[1]['result'])
+            tool = next(t for t in replies[2]['result']['tools'] if t['name'] == 'settings.manage')
+            self.assertIn({'type': 'global'}, tool['_meta']['openai/ui']['entrypoints'])
+            self.assertFalse(replies[3]['result']['structuredContent']['values']['monitoringEnabled'])
+            self.assertIn('<!doctype html>', replies[4]['result']['contents'][0]['text'].lower())
+            self.assertFalse(path.exists())
 
     def test_mcp_wire_capability_and_partial_update(self):
         with tempfile.TemporaryDirectory() as td:

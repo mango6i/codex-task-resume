@@ -6,8 +6,8 @@ import sys
 import time
 import state as core
 
-DEFAULTS = {'threshold': 2, 'delaySeconds': 120, 'checkSeconds': 60,
-            'expiryHours': 72, 'message': '继续任务', 'limitId': 'codex'}
+DEFAULTS = {'threshold': 10, 'delaySeconds': 120, 'checkSeconds': 60,
+            'expiryHours': 72, 'message': core.DEFAULT_MESSAGE, 'limitId': 'codex', 'followCurrentAccount': True}
 
 
 def preference_path(state_path):
@@ -32,12 +32,12 @@ def values(state_path):
     cfg, s = effective(state_path)
     return {'threshold': cfg['threshold'], 'delayMinutes': cfg['delaySeconds']/60,
             'checkSeconds': cfg['checkSeconds'], 'message': cfg['message'],
-            'monitoringEnabled': bool(s and s['enabled'])}
+            'monitoringEnabled': bool(s and s['enabled']), 'followCurrentAccount': cfg['followCurrentAccount']}
 
 
 def update(state_path, patch, now=None):
     now = time.time() if now is None else now
-    allowed = {'threshold', 'delayMinutes', 'checkSeconds', 'message', 'monitoringEnabled'}
+    allowed = {'threshold', 'delayMinutes', 'checkSeconds', 'message', 'monitoringEnabled', 'followCurrentAccount'}
     if not isinstance(patch, dict) or not patch or set(patch)-allowed:
         raise ValueError('设置为空或包含不支持的字段')
     converted = {}
@@ -53,6 +53,8 @@ def update(state_path, patch, now=None):
         converted['message'] = message
     if 'monitoringEnabled' in patch and not isinstance(patch['monitoringEnabled'], bool):
         raise ValueError('启用开关必须是布尔值')
+    if 'followCurrentAccount' in patch and not isinstance(patch['followCurrentAccount'], bool):
+        raise ValueError('账号跟随开关必须是布尔值')
     with core.locked(state_path):
         cfg, s = effective(state_path)
         if patch.get('monitoringEnabled') is True and (not s or not s.get('accountId') or not s.get('controllerId')):
@@ -61,6 +63,8 @@ def update(state_path, patch, now=None):
         for key in ['threshold', 'checkSeconds', 'message']:
             if key in converted:
                 cfg[key] = converted[key]
+        if 'followCurrentAccount' in patch:
+            cfg['followCurrentAccount'] = patch['followCurrentAccount']
         if 'delayMinutes' in converted:
             cfg['delaySeconds'] = int(round(converted['delayMinutes']*60))
         if s:
@@ -68,7 +72,7 @@ def update(state_path, patch, now=None):
             if cfg['delaySeconds'] != old_delay:
                 for item in s['queue'].values():
                     if item['status'] == 'pending':
-                        item['dueAt'] = item['resetAt'] + cfg['delaySeconds']
+                        item['dueAt'] = core.recovery_schedule.due_at(s, item)
                         item['expiresAt'] = item['dueAt'] + cfg['expiryHours']*3600
                 s['scheduledFor'] = None
                 s['armLeaseUntil'] = 0

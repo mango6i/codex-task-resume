@@ -15,9 +15,9 @@ const decode = (r, operation = 'Native tool') => {
 };
 // Only read operations may retry, once in this pass. Sends and reservations
 // never go through this helper; uncertainty still prevents replay.
-const readNative = async (operation, read) => {
+const readNative = async (operation, read, validate = value => value) => {
   for (let attempt = 0; attempt < 2; attempt++) {
-    try { return decode(await read(), operation); }
+    try { return validate(decode(await read(), operation)); }
     catch (error) {
       if (attempt === 1) throw Error(operation + ' failed after 2 read attempts: ' + String(error));
     }
@@ -50,34 +50,60 @@ const local = async (action, payload = {}) => {
 };
 const readQuota = async () => {
   try {
-    return await readNative('Live quota', () => tools.mcp__codex_app__get_usage_limits({}));
+    let observedAt;
+    const usage = await readNative('Live quota', () => {
+      observedAt = Date.now()/1000;
+      return tools.mcp__codex_app__get_usage_limits({});
+    });
+    return {usage, observedAt};
   } catch (nativeError) {
     try {
       const fallback = await local('read-quota');
       if (!fallback.usage || !Number.isFinite(fallback.observedAt)
           || Math.abs(Date.now()/1000-fallback.observedAt) > 90)
         throw Error('Fresh read-only quota unavailable');
-      return fallback.usage;
+      return fallback;
     } catch (error) {
       throw Error(String(nativeError) + '; read-only quota fallback: ' + String(error));
     }
   }
 };
 const report = {sent: [], skipped: [], failures: []};
+const recorded = async target => {
+    let observedAt;
+    return await readNative('Recorded task status', () => {
+      observedAt = Date.now()/1000;
+      return tools.mcp__codex_app__wait_threads({
+        targets: [{threadId: target.threadId, hostId: 'local'}], timeoutMs: 0});
+    }, snapshot => {
+      const matches = snapshot.polls?.filter(p => p.thread?.id === target.threadId) || [];
+      if (matches.length !== 1) {
+        const detail = snapshot.errors?.filter(e => e.threadId === target.threadId)
+          .map(e => e.message).join('; ');
+        throw Error(detail || 'Exact recorded native target unavailable');
+      }
+      return {poll: matches[0], observedAt};
+    });
+};
 const plan = await local('plan');
 for (const target of plan.targets) {
   if (target.dueAt > Date.now()/1000) continue;
   let reservation, capturedTurnId;
   try {
     // Only this recorded target. No inventory scan, history read or task-text analysis.
-    const [usage, snapshot] = await Promise.all([
+    const [quota, snapshot] = await Promise.allSettled([
       readQuota(),
-      readNative('Recorded task status', () => tools.mcp__codex_app__wait_threads({
-        targets: [{threadId: target.threadId, hostId: 'local'}], timeoutMs: 0}))
+      recorded(target)
     ]);
+    // Wait for both reads, including any persistent failure hold, before finish.
+    if (quota.status === 'rejected') throw quota.reason;
+    if (snapshot.status === 'rejected') throw snapshot.reason;
+    const usage = quota.value.usage, poll = snapshot.value.poll;
     const clock = await tools.clock__curr_time({});
-    const poll = snapshot.polls?.find(p => p.thread?.id === target.threadId);
-    if (!poll) throw Error('Recorded native target unavailable');
+    const now = Date.parse(clock.current_time.replace(' UTC', 'Z').replace(' ', 'T'))/1000;
+    const observedAt = Math.min(quota.value.observedAt, snapshot.value.observedAt);
+    if (!Number.isFinite(now) || now-observedAt > 90 || observedAt-now > 5)
+      throw Error('Native observation became stale while checking the target');
     capturedTurnId = poll.latestTurn?.id;
     // Never forward conversation text into the helper or model output.
     const thread = poll.thread, turn = poll.latestTurn || {};
@@ -87,7 +113,7 @@ for (const target of plan.targets) {
       completedAt: turn.completedAt, error: {message: turn.error?.message}},
       assistantPhase: poll.latestAssistantMessage?.phase}]};
     reservation = await local('reserve', {threadId: target.threadId, windowKey: target.windowKey,
-      observedAt: Date.parse(clock.current_time.replace(' UTC', 'Z').replace(' ', 'T'))/1000,
+      observedAt,
       usage, snapshot: flags});
     if (!reservation.accepted) {
       report.skipped.push(target.threadId);
@@ -95,6 +121,14 @@ for (const target of plan.targets) {
       continue;
     }
   } catch (error) {
+    // Retain the candidate without repeated model wake-ups. Only a fresh
+    // trusted work event for this exact turn can release the persistent hold.
+    try {
+      await local('defer', {threadId: target.threadId, turnId: target.turnId,
+        windowKey: target.windowKey, reason: String(error)});
+    } catch (holdError) {
+      report.failures.push({threadId: target.threadId, stage: 'defer', reason: String(holdError)});
+    }
     report.failures.push({threadId: target.threadId, stage: 'check', reason: String(error)});
     continue;
   }

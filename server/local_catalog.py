@@ -8,6 +8,7 @@ import threading
 import time
 
 import state as core
+import hook_health
 from runtime_paths import find_codex
 from hook import quota_environment
 
@@ -47,7 +48,7 @@ class Reader:
             raise
 
     def call(self, method, params):
-        if method not in {'initialize', 'account/rateLimits/read', 'thread/list', 'thread/read'}:
+        if method not in {'initialize', 'account/rateLimits/read', 'thread/list', 'thread/read', 'hooks/list'}:
             raise ValueError('Inventory only allows read-only requests.')
         if time.monotonic() >= self.deadline:
             raise ValueError('本地对话读取超时，请稍后刷新。')
@@ -103,7 +104,8 @@ def normalize(thread, state):
     recent = 0 <= time.time()-activity.get('seenAt', 0) < 86400
     return {'id': identifier, 'title': thread.get('name') or thread.get('threadName') or '未命名对话',
             'project': cwd or '', 'updatedAt': thread.get('updatedAt'), 'selectable': allowed,
-            'activity': ('observed_active' if activity.get('active') else 'observed_stopped') if recent else 'unverified',
+            'activity': ('observed_active' if time.time()-activity.get('seenAt', 0) <= 90 else 'stale_active')
+                        if recent and activity.get('active') else 'observed_stopped' if recent else 'unverified',
             'lastEventAt': activity.get('seenAt') if activity else None,
             'reason': '' if allowed else '不支持的来源、非本地任务、控制对话或已排除任务'}
 
@@ -113,7 +115,9 @@ def saved_state(path):
 
 
 def monitor_state(state, quota):
-    pending = sum(item['status'] == 'pending' for item in (state or {}).get('queue', {}).values())
+    items = core.recovery_schedule.pending(state or {}, time.time(), include_held=True)
+    pending = len(items)
+    held = sum(bool(item.get('recoveryHold')) for item in items)
     enabled = bool(state and state['enabled'])
     scheduled = bool(state and state.get('automationId') and state.get('scheduledFor'))
     schedule_error = (state or {}).get('scheduleError')
@@ -123,21 +127,28 @@ def monitor_state(state, quota):
         except ValueError as error:
             scheduled = False
             schedule_error = str(error)
-    threshold = (state or {}).get('settings', {}).get('threshold', 2)
+    threshold = (state or {}).get('settings', {}).get('threshold', 10)
+    health = hook_health.cached()
     if not state:
         phase = 'setup_required'
     elif not enabled:
         phase = 'disabled'
+    elif health['status'] in {'review_required', 'disabled'}:
+        phase = 'hooks_blocked'
+    elif health['status'] == 'unavailable':
+        phase = 'hooks_unavailable'
     elif scheduled:
         phase = 'schedule_record'
-    elif pending:
+    elif pending > held:
         phase = 'pending_unscheduled'
+    elif held:
+        phase = 'recovery_held'
     elif quota['remaining'] >= threshold:
         phase = 'waiting_threshold'
     else:
         phase = 'low_quota'
     return {'initialized': bool(state), 'enabled': enabled, 'threshold': threshold,
-            'pendingCount': pending, 'scheduled': scheduled, 'phase': phase,
+            'pendingCount': pending, 'heldCount': held, 'scheduled': scheduled, 'phase': phase,
             'scheduledFor': (state or {}).get('scheduleWakeAt') if scheduled else None,
             'scheduleError': schedule_error,
             'selectedCount': len(selection(state)['threads']),
@@ -145,7 +156,7 @@ def monitor_state(state, quota):
             'lastEventAt': max([v.get('seenAt', 0) for v in (state or {}).get('runtime', {}).values()] or [0]) or None,
             'serviceConnected': time.time()-(state or {}).get('serviceHeartbeatAt', 0) < 20,
             'lastProbeError': (state or {}).get('lastProbeError'),
-            'hookTrust': 'not_checked', 'modelFreeRead': True}
+            'hookTrust': health['status'], 'hookReviewCount': health['reviewCount'], 'modelFreeRead': True}
 
 
 def read_quota(path, reader_factory=Reader):
@@ -170,7 +181,15 @@ def read_quota(path, reader_factory=Reader):
                              'readAt': cached['observedAt']}, 'stale': True,
                     'monitor': monitor_state(state, cached)}
         raise ValueError('暂时无法连接额度服务，请稍后重试。')
+    import account_follow
+    def confirm():
+        with reader_factory() as reader:
+            return reader.call('account/rateLimits/read', {})
+    usage = account_follow.reconcile(path, usage, confirm)
+    state = saved_state(path)
     quota = core.quota(usage, (state or {}).get('settings', {}).get('limitId', 'codex'))
+    if reader_factory is Reader:
+        hook_health.refresh(Reader)
     if state and quota['accountId'] != state['accountId']:
         raise ValueError('登录账号已改变，请点击续接设置顶部的“绑定当前账号”。')
     return {'quota': {'remaining': quota['remaining'], 'resetAt': quota['reset'], 'readAt': time.time()}, 'stale': False,
@@ -181,6 +200,9 @@ def list_threads(path, cursor=None, reader_factory=Reader):
     state = saved_state(path)
     with reader_factory() as reader:
         usage = reader.call('account/rateLimits/read', {})
+        import account_follow
+        usage = account_follow.reconcile(path, usage, lambda: reader.call('account/rateLimits/read', {}))
+        state = saved_state(path)
         quota = core.quota(usage, (state or {}).get('settings', {}).get('limitId', 'codex'))
         if state and quota['accountId'] != state['accountId']:
             raise ValueError('登录账号已改变，请点击续接设置顶部的“绑定当前账号”。')
@@ -190,6 +212,8 @@ def list_threads(path, cursor=None, reader_factory=Reader):
             params['cursor'] = cursor
         result = reader.call('thread/list', params)
     chosen = selection(state)
+    if reader_factory is Reader:
+        hook_health.refresh(Reader)
     return {'threads': [normalize(thread, state) for thread in result['data']],
             'nextCursor': result.get('nextCursor'), 'selection': {'mode': chosen['mode'],
                 'threadIds': list(chosen['threads'])},
@@ -207,6 +231,9 @@ def update_selection(path, mode, identifiers, reader_factory=Reader, now=None):
         raise ValueError('全局控制尚未初始化。只需初始化一个控制对话，不需要逐个对话设置。')
     with reader_factory() as reader:
         usage = reader.call('account/rateLimits/read', {})
+        import account_follow
+        usage = account_follow.reconcile(path, usage, lambda: reader.call('account/rateLimits/read', {}), now)
+        before = saved_state(path)
         quota = core.quota(usage, before['settings']['limitId'])
         if quota['accountId'] != before['accountId']:
             raise ValueError('登录账号已改变，未保存选择。')

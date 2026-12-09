@@ -167,7 +167,8 @@ class Behavior(unittest.TestCase):
             s['enabled'] = False
             core.atomic_write(path, s)
             message = Path(td)/'message.txt'
-            message.write_text('继续任务\n请保持上一轮范围。', encoding='utf-8')
+            exact = '继续任务\r\n请保持上一轮范围。'
+            message.write_bytes(exact.encode('utf-8'))
             r = subprocess.run([sys.executable, str(SCRIPTS/'state.py'), '--state', str(path),
                 '--now', '1100', 'init', '--account', 'a', '--controller', 'controller',
                 '--authorized', '--preserve-enabled-state', '--threshold', '5',
@@ -177,7 +178,7 @@ class Behavior(unittest.TestCase):
             saved = core.load(path)
             self.assertFalse(saved['enabled'])
             self.assertEqual(saved['settings']['threshold'], 5)
-            self.assertEqual(saved['settings']['message'], message.read_text(encoding='utf-8'))
+            self.assertEqual(saved['settings']['message'], exact)
             self.assertEqual(next(iter(saved['queue'].values()))['dueAt'], 1160)
 
 

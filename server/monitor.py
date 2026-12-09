@@ -6,16 +6,19 @@ import uuid
 
 import state as core
 import hook
+import account_follow
 
 
 def tick(path, usage_provider=hook.read_usage, now=None):
+    fixed_now = now
     now = time.time() if now is None else now
     if not path.exists():
         return
     token = uuid.uuid4().hex
     with core.locked(path):
         state = core.load(path)
-        if not state['enabled']:
+        if not state['enabled'] and not (state['settings'].get('followCurrentAccount')
+                and core.monitoring_requested(state) and state.get('authorization')):
             return
         state['serviceHeartbeatAt'] = now
         state['servicePid'] = os.getpid()
@@ -26,7 +29,11 @@ def tick(path, usage_provider=hook.read_usage, now=None):
         core.atomic_write(path, state)
     try:
         usage = usage_provider()
+        usage = account_follow.reconcile(path, usage, usage_provider, fixed_now, token)
         with core.locked(path):
+            # Hooks may have recorded newer activity during the network read.
+            # Judge that activity against the current snapshot, not probe start.
+            now = time.time() if fixed_now is None else fixed_now
             state = core.load(path)
             if state.get('probeToken') != token:
                 return

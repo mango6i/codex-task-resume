@@ -2,13 +2,13 @@
 
 The local detector calls a documented read-only quota endpoint through a separate stdio app-server. It never starts a turn, resumes a thread, or calls inference. A separate process cannot establish whether desktop tasks are active, so only native desktop tools determine final task status and send messages.
 
-Native hooks must be reviewed/trusted by the user. They run on session start/resume, user prompt, tool completion, turn stop, interrupt, and session end. There is no generic window-open event. The MCP service runs a model-free worker only for the life of its client connection. Tool-completion hooks are asynchronous; the other checks may briefly wait for the read-only query. A shared throttle and query lease prevent concurrent/repeated network checks.
+Native hooks must be reviewed/trusted by the user. They run on session start/resume, user prompt, tool start, tool completion, turn stop, interrupt, and session end. There is no generic window-open event. The MCP service runs a model-free worker only for the life of its client connection. Tool-completion hooks are asynchronous; the other checks may briefly wait for the read-only query. A shared throttle and query lease prevent concurrent/repeated network checks.
 
 ## CLI
 
 Version 1.0 uses `server/settings_mcp.py` (local stdio, official `openai/settings` capability) and the official host settings form only. Native read/update tools use `preferences.py`. Read operations create no state, query no quota and request no inference. Partial updates retain the other values. A preference edit never activates monitoring; only the explicit monitoring switch can enable an initialized state. Capability schema: https://github.com/openai/mcp-extensions/blob/main/docs/spec.md#structured-settings
 
-Before first activation, saved preferences are kept beside state in `preferences.json`. First initialization imports them without enabling when `--preserve-enabled-state` is passed. A different account/controller still requires explicit ownership migration. Native settings changes to pending delay clear the scheduling marker so the next local task event can re-arm; they never cause an early send. Turning the switch off blocks local dispatch immediately; an already scheduled native check may still wake once and then exit/pause itself.
+Before first activation, saved preferences are kept beside state in `preferences.json`. First initialization imports them without enabling when `--preserve-enabled-state` is passed. A different controller still requires explicit ownership migration. Login changes can follow the saved automatic account-follow setting. Native settings changes to pending delay clear the scheduling marker so the next local task event can re-arm; they never cause an early send. Turning the switch off blocks local dispatch immediately; an already scheduled native check may still wake once and then exit/pause itself.
 
 For an account change, the quota strip provides **绑定当前账号 / Bind current account**. It reads live identity twice and writes a complete backup before migration. Settings/scope/controller/send results and the user's monitoring preference survive a switch; automatic account suspension is tracked separately from an explicit user stop. Recorded eligible pending turns are moved to the newly bound account's live reset plus saved delay. Retired copies and reservations/results stay preserved. Old timer IDs are retired; eligible task events establish a current-account native check. Same-account binding is read-only and cannot postpone recovery. Lifecycle events keep turn IDs and timestamps during suspension so enabling mid-turn can resume detection without fabricating activity; Stop/Interrupt still prevent late callback resurrection.
 
@@ -20,7 +20,7 @@ After at most two failed native quota reads in the same pass, `recovery_fast.py 
 
 ```text
 python <state.py> paths
-python <state.py> --state <absolute-state.json> init --account <id> --controller <id> --authorized --threshold 2 --delay-seconds 120 --check-seconds 60 --message-file <UTF-8.txt>
+python <state.py> --state <absolute-state.json> init --account <id> --controller <id> --authorized --threshold 10 --delay-seconds 120 --check-seconds 60 --message-file <UTF-8.txt>
 python <state.py> --state <state.json> status
 python <state.py> --state <state.json> recovery-status
 python <state.py> --state <state.json> arm-plan
@@ -105,3 +105,11 @@ Do not ask every wake to load this reference or reconstruct observations using c
 - Read-only account/rateLimits/read: https://learn.chatgpt.com/docs/app-server
 
 A native scheduled model turn and the target continuation consume normal quota. Read-only local quota queries request no inference. Installation/trust/activation in the user's client remains necessary; source-level tests and a quota probe do not prove that an installed plugin has fired or completed a real reset cycle.
+
+## Recovery holds and activity freshness
+
+A recorded target is queried at most twice in one pass, including native per-target errors returned inside an otherwise successful wait response. A persistent check failure records its reason on that exact turn and window as `recoveryHold`; keep the candidate and send ledger, but exclude the held entry from automatic timer requests. The UI shows deferred count and failure state. A new trusted work event for the exact turn, or a twice-confirmed account switch, releases the hold for one new check. Never replace an inaccessible target with a similarly titled chat.
+
+PreToolUse now checks before a long-running tool starts; PostToolUse remains asynchronous. Events do not fabricate native runtime status: records older than 90 seconds remain insufficient to capture, and an activity badge becomes stale rather than claiming a task is still running. A thought-only interval with no task event can still leave no arming opportunity before quota exhaustion.
+
+Reservation deduplicates the exact thread and turn across windows and account copies, including reserved, sent and uncertain outcomes. Native status and quota retain their own request timestamps across concurrent reads; a slow counterpart cannot make an older snapshot fresh. Already-active work after genuine recovery and archived targets retire the old candidate without sending.

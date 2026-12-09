@@ -79,7 +79,8 @@ html,body{height:100%;overflow:hidden}
  .app-header .version{margin-left:auto}
 }
 
-.brandmark{background:transparent;box-shadow:none;overflow:hidden}.brandmark img{display:block;width:100%;height:100%;object-fit:contain;border-radius:9px}.steps{align-items:start}</style>
+.brandmark{background:transparent;box-shadow:none;overflow:hidden}.brandmark img{display:block;width:100%;height:100%;object-fit:contain;border-radius:9px}.steps{align-items:start}.threshold-presets{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}.threshold-presets .preset{padding-left:2px;padding-right:2px}
+</style>
 </head>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
@@ -116,7 +117,7 @@ html,body{height:100%;overflow:hidden}
 <div id="panel-settings" role="tabpanel" aria-labelledby="tab-settings">
  <div class="page">
   <div class="intro"><div><div class="eyebrow">YOUR CONTINUATION RULE</div><h1>设置你的续接方式</h1><p>额度恢复后，按你保存的提示词接着处理未完成任务。</p></div><span class="saved-pill" id="saved-pill"><span class="dot"></span><span id="save-state">正在读取</span></span></div>
-  <section class="quota-strip" aria-label="五小时额度"><div><small>剩余额度</small><strong id="live-quota">—</strong></div><div><small>实际刷新时间</small><strong id="live-reset">暂未获取</strong></div><div><small>预计复查时间</small><strong id="live-due">暂未获取</strong></div><div style="margin-left:auto;display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="button" id="account-bind" title="切换账号后点击，按当前账号刷新额度，保留参数和监控开关。">绑定当前账号</button><button type="button" class="button" id="quota-refresh">刷新额度</button></div><p id="quota-note">刷新时间来自账号额度接口；预计复查须有原生排程。</p></section>
+  <section class="quota-strip" aria-label="五小时额度"><div><small>剩余额度</small><strong id="live-quota">—</strong></div><div><small>实际刷新时间</small><strong id="live-reset">暂未获取</strong></div><div><small>预计复查时间</small><strong id="live-due">暂未获取</strong></div><div style="margin-left:auto;display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="button" id="account-bind" title="账号自动跟随；此按钮用于手动重新识别当前登录账号。">识别当前账号</button><button type="button" class="button" id="quota-refresh">刷新额度</button></div><p id="quota-note">自动跟随当前账号；预计复查须有原生排程。</p></section>
   <div id="load-error" class="error-box" hidden><h2>暂时无法读取设置</h2><p id="load-error-text"></p><button type="button" class="button" id="retry">重新读取</button></div>
   <div class="workspace">
    <form id="settings" novalidate>
@@ -124,7 +125,7 @@ html,body{height:100%;overflow:hidden}
      <section class="card">
       <div class="section-head"><span class="number">01</span><h2>什么时候开始记录</h2><span class="meta">触发条件</span></div>
       <div class="two">
-       <div class="field"><label for="threshold">剩余五小时额度低于</label><div class="input"><input id="threshold" type="number" min="0.01" max="99" step="any" required aria-describedby="threshold-help"><span class="unit">%</span></div><p class="hint" id="threshold-help">严格低于此值时，记录运行中的任务。</p><div class="preset-row" aria-label="常用阈值"><button type="button" class="preset" data-threshold="1" aria-pressed="false">1%</button><button type="button" class="preset" data-threshold="2" aria-pressed="false">2%</button><button type="button" class="preset" data-threshold="5" aria-pressed="false">5%</button><span class="default">默认 2%</span></div></div>
+       <div class="field"><label for="threshold">剩余五小时额度低于</label><div class="input"><input id="threshold" type="number" min="0.01" max="99" step="any" required aria-describedby="threshold-help"><span class="unit">%</span></div><p class="hint" id="threshold-help">严格低于此值时，记录运行中的任务。</p><div class="preset-row threshold-presets" aria-label="常用阈值"><button type="button" class="preset" data-threshold="5" aria-pressed="false">5%</button><button type="button" class="preset" data-threshold="6" aria-pressed="false">6%</button><button type="button" class="preset" data-threshold="7" aria-pressed="false">7%</button><button type="button" class="preset" data-threshold="8" aria-pressed="false">8%</button><button type="button" class="preset" data-threshold="9" aria-pressed="false">9%</button><button type="button" class="preset" data-threshold="10" aria-pressed="false">10%</button><span class="default" style="grid-column:1/-1">默认 10%</span></div></div>
        <div class="field"><label for="delayMinutes">额度刷新后等待</label><div class="input"><input id="delayMinutes" type="number" min="1" max="60" step="any" required aria-describedby="delay-help"><span class="unit">分钟</span></div><p class="hint" id="delay-help">等待结束后复查额度与任务状态。</p><div class="preset-row" aria-label="常用等待时间"><button type="button" class="preset" data-delay="1" aria-pressed="false">1 分钟</button><button type="button" class="preset" data-delay="2" aria-pressed="false">2 分钟</button><span class="default">默认 2 分钟</span></div></div>
       </div>
      </section>
@@ -136,7 +137,7 @@ html,body{height:100%;overflow:hidden}
      <section class="card">
       <div class="section-head"><span class="number">03</span><h2>运行与检测</h2><span class="meta">保存后生效</span></div>
       <div class="control-row"><div><label class="control-label" for="monitoringEnabled">开启自动续接</label><p class="control-desc" id="enable-help">需先初始化控制对话，并信任本插件的检测脚本。</p></div><label class="switch"><input id="monitoringEnabled" type="checkbox" role="switch" aria-describedby="enable-help"><span class="track" aria-hidden="true"></span></label></div>
-      <div class="divider"></div>
+      <div class="divider"></div><div class="control-row"><div><label class="control-label" for="followCurrentAccount">自动跟随登录账号</label><p class="control-desc">换号无需重复绑定；有额度时续接已记录的额度中断任务。不换号按原刷新时间续接。</p></div><label class="switch"><input id="followCurrentAccount" type="checkbox" role="switch"><span class="track" aria-hidden="true"></span></label></div><div class="divider"></div>
       <div class="control-row interval"><div><label class="control-label" for="checkSeconds">检测最短间隔</label><p class="control-desc">合并间隔内的任务事件，避免重复查询。</p></div><div class="input"><input id="checkSeconds" type="number" min="30" max="3600" step="1" required aria-describedby="interval-help"><span class="unit">秒</span></div></div>
       <div class="note" id="interval-help"><svg class="ico" aria-hidden="true"><use href="#info"/></svg><p>插件服务连接期间定期只读检查额度，空闲对话也会检测；任务事件另行记录活动。只读检测不调用模型，恢复检查和任务执行会使用正常额度。</p></div>
      </section>
@@ -211,7 +212,7 @@ html,body{height:100%;overflow:hidden}
 <script>
 const {t}=window.TaskResumeI18n;window.TaskResumeI18n.staticText(document);
 (()=>{
-const ids=['threshold','delayMinutes','message','checkSeconds','monitoringEnabled'];
+const ids=['threshold','delayMinutes','message','checkSeconds','monitoringEnabled','followCurrentAccount'];
 const el=id=>document.getElementById(id),pending=new Map();
 let nextId=0,origin='*',saved=null,ready=false,busy=false,loading=false,initialized=false,lastSavedAt='',feedbackTimer,liveQuota=null,quotaBusy=false;
 const timeText=stamp=>Number.isFinite(stamp)?new Date(stamp*1000).toLocaleTimeString(window.TaskResumeI18n.language,{hour:'2-digit',minute:'2-digit',hour12:false}):t('暂未获取');
@@ -226,7 +227,7 @@ el('project-home').addEventListener('click',async event=>{
  else if(window.parent!==window){event.preventDefault();try{const result=await request('ui/open-link',{url:href});if(result?.isError)throw new Error(t('客户端未能打开链接'));}catch(error){feedback(t('项目主页未打开'),t('请复制地址 https://github.com/mango6i/codex-task-resume 到浏览器。')+(error?.message||''),'error');}}
 });
 function setStatus(text,tone=''){el('status').textContent=text;el('status').dataset.tone=tone;el('footer').dataset.tone=tone;el('status-icon').setAttribute('href',busy||loading?'#spinner':tone==='error'?'#info':'#check');el('footer').classList.toggle('loading',loading);el('footer').classList.toggle('saving',busy);}
-function values(){return Object.fromEntries(ids.map(id=>[id,id==='monitoringEnabled'?el(id).checked:id==='message'?el(id).value:Number(el(id).value)]));}
+function values(){return Object.fromEntries(ids.map(id=>[id,el(id).type==='checkbox'?el(id).checked:id==='message'?el(id).value:Number(el(id).value)]));}
 function changes(){const current=values();return Object.fromEntries(ids.filter(id=>saved&&current[id]!==saved[id]).map(id=>[id,current[id]]));}
 function preview(){
  if(!saved)return;
@@ -250,7 +251,7 @@ function renderQuota(){
 }
 async function refreshQuota(){
  if(quotaBusy||busy)return;quotaBusy=true;el('quota-refresh').disabled=true;el('account-bind').disabled=true;el('quota-note').textContent=t('正在读取额度…');
- try{const response=await call('quota.read',{});liveQuota=resultData(response);renderQuota();el('quota-note').textContent=liveQuota.stale?t('刷新暂未成功，显示 {time} 的最近成功数据；稍后可重试。',{time:timeText(liveQuota.quota.readAt)}):t('刷新时间来自账号额度接口；预计复查须有原生排程。');}
+ try{const response=await call('quota.read',{});liveQuota=resultData(response);if(saved&&typeof liveQuota.monitor?.enabled==='boolean'){const dirty=el('monitoringEnabled').checked!==saved.monitoringEnabled;saved.monitoringEnabled=liveQuota.monitor.enabled;if(!dirty)el('monitoringEnabled').checked=saved.monitoringEnabled;}renderQuota();el('quota-note').textContent=['review_required','disabled'].includes(liveQuota.monitor?.hookTrust)?t('任务检测未运行：请到设置 → Hooks 审核并信任检测脚本。当前不会记录候选或建立续接排程。'):liveQuota.stale?t('刷新暂未成功，显示 {time} 的最近成功数据；稍后可重试。',{time:timeText(liveQuota.quota.readAt)}):t('自动跟随当前账号；预计复查须有原生排程。');}
  catch(error){liveQuota=null;renderQuota();el('quota-note').textContent=t('读取额度失败：')+t(error.message);}
  finally{quotaBusy=false;controls();}
 }
@@ -265,23 +266,23 @@ el('account-bind').addEventListener('click',async()=>{
   const detail=data.changed?t('已绑定当前账号，并按该账号刷新时间更新候选。参数、范围和监控开关已保留，旧记录已备份。')+' '+t(data.values.monitoringEnabled?'自动续接已开启，等待任务事件核验排程。':'自动续接保持关闭。'):t('当前账号已绑定，无需重复关联。');
   el('quota-note').textContent=detail;setStatus(detail,'success');feedback(t(data.changed?'账号绑定成功':'账号已绑定'),detail);
  }catch(error){setStatus(t('绑定失败：')+error.message,'error');feedback(t('账号未重新绑定'),error.message,'error');}
- finally{busy=false;el('account-bind').textContent=t('绑定当前账号');controls();}
+ finally{busy=false;el('account-bind').textContent=t('识别当前账号');controls();}
 });
 setInterval(()=>{if(initialized&&!document.hidden)refreshQuota();},60000);
 function controls(){const dirty=!!saved&&Object.keys(changes()).length>0;el('save').disabled=!ready||busy||!dirty;el('reset').disabled=!ready||busy||!dirty;el('fields').disabled=!ready||busy;el('account-bind').disabled=!ready||busy||quotaBusy;el('quota-refresh').disabled=busy||quotaBusy;el('settings').setAttribute('aria-busy',String(busy||loading));const confirmed=ready&&!busy&&!dirty&&!!lastSavedAt;el('save').dataset.saved=String(confirmed);el('save-label').textContent=busy?t('正在保存…'):confirmed?t('已保存'):t('保存设置');preview();}
-function apply(v){if(!v||ids.some(id=>!(id in v)))throw new Error(t('设置数据不完整，未修改已保存参数。'));saved={...v};for(const id of ids){if(id==='monitoringEnabled')el(id).checked=!!v[id];else el(id).value=v[id];}ready=true;controls();}
+function apply(v){if(!v||ids.some(id=>!(id in v)))throw new Error(t('设置数据不完整，未修改已保存参数。'));saved={...v};for(const id of ids){if(el(id).type==='checkbox')el(id).checked=!!v[id];else el(id).value=v[id];}ready=true;controls();}
 function resultData(result){if(result?.isError)throw new Error(result.content?.find(x=>x.type==='text')?.text||t('读取失败'));if(result?.structuredContent&&typeof result.structuredContent==='object')return result.structuredContent;for(const item of result?.content||[]){if(item.type!=='text')continue;try{const data=JSON.parse(item.text);if(data&&typeof data==='object'&&!Array.isArray(data))return data;}catch{}}throw new Error(t('客户端没有返回有效设置。'));}
 function unpack(result){const data=resultData(result);if(!data?.values)throw new Error(t('客户端没有返回有效设置。'));const setup=result?._meta?.['skillhub/setup'];if(setup){el('setup-text').textContent=setup.configured?t('控制对话已初始化 · 脚本信任请在客户端确认'):t('尚未初始化控制对话');el('setup-state').dataset.state=setup.configured?'configured':'needed';}else{el('setup-text').textContent=t('脚本信任与初始化请按指南确认');}return data.values;}
 async function call(name,args){return request('tools/call',{name,arguments:args},['quota.read','tasks.list','tasks.select','account.rebind'].includes(name)?40000:15000);}
 let taskLoaded=false,taskBusy=false,taskRows=[],taskNext=null,taskChosen=new Set(),taskSaved=new Set(),taskSavedMode='automatic',taskConfirmed=false;
-const taskPhases={setup_required:t('尚未初始化'),disabled:t('监控已关闭'),waiting_threshold:t('等待低额度触发'),low_quota:t('已达低额度条件'),pending_unscheduled:t('候选已记录 · 未排程'),schedule_record:t('恢复检查已排程')};
+const taskPhases={recovery_held:t('候选读取失败 · 已暂停重试'),hooks_unavailable:t('检测能力未确认'),hooks_blocked:t('检测脚本待审核'),setup_required:t('尚未初始化'),disabled:t('监控已关闭'),waiting_threshold:t('等待低额度触发'),low_quota:t('已达低额度条件'),pending_unscheduled:t('候选已记录 · 未排程'),schedule_record:t('恢复检查已排程')};
 function renderMonitor(data){
  const monitor=data.monitor,quota=data.quota,phase=monitor.phase;
  const reset=timeText(quota.resetAt);liveQuota=data;renderQuota();
- el('task-phase').textContent=taskPhases[phase]||t('状态待核验');el('task-phase').dataset.warning=String(['pending_unscheduled','low_quota','setup_required'].includes(phase));
+ el('task-phase').textContent=taskPhases[phase]||t('状态待核验');el('task-phase').dataset.warning=String(['pending_unscheduled','low_quota','setup_required','recovery_held','hooks_unavailable','hooks_blocked'].includes(phase));
  el('task-monitor').replaceChildren();
- for(const [label,value] of [[t('剩余额度'),quota.remaining+'%'],[t('刷新时间'),reset],[t('触发阈值'),'< '+monitor.threshold+'%'],[t('已选对话'),monitor.selectedCount??taskSaved.size],[t('待续接'),monitor.pendingCount+t(' 个')],[t('最近成功检测'),monitor.lastCheckedAt?timeText(monitor.lastCheckedAt):t('暂无记录')],[t('检测服务'),t(monitor.serviceConnected?'服务已连接':'尚无服务心跳')],[t('最近任务事件'),monitor.lastEventAt?timeText(monitor.lastEventAt):t('暂无记录')],[t('续接排程'),monitor.scheduledFor?timeText(monitor.scheduledFor):t('尚未排程')]]){const item=document.createElement('div'),caption=document.createElement('small'),number=document.createElement('strong');caption.textContent=label;number.textContent=value;item.append(caption,number);el('task-monitor').append(item);}
- const detail={setup_required:t('先初始化一个全局控制对话；无需在每个目标对话发送设置指令。'),disabled:t('参数和对话选择已保留。监控开关关闭，后续不会自动发送。'),waiting_threshold:t('当前额度尚未低于 ')+monitor.threshold+t('%，暂不入队。只有低额度时实际运行的任务才会记录；勾选的空闲对话不会入队。目前没有恢复排程。'),low_quota:t('额度已低于阈值，但尚无待续接候选。需确认目标范围与检测脚本；目前没有恢复排程。'),pending_unscheduled:t('已有 ')+monitor.pendingCount+t(' 个候选，尚未安排恢复检查，不能保证到时自动续接。'),schedule_record:t('已核验客户端排程已启用，并绑定此控制对话；到时仍需检查额度和原任务状态。')};
+ for(const [label,value] of [[t('剩余额度'),quota.remaining+'%'],[t('刷新时间'),reset],[t('触发阈值'),'< '+monitor.threshold+'%'],[t('已选对话'),monitor.selectedCount??taskSaved.size],[t('待续接'),monitor.pendingCount+t(' 个')],[t('暂缓候选'),(monitor.heldCount||0)+t(' 个')],[t('最近成功检测'),monitor.lastCheckedAt?timeText(monitor.lastCheckedAt):t('暂无记录')],[t('检测服务'),t(monitor.serviceConnected?'服务已连接':'尚无服务心跳')],[t('最近任务事件'),monitor.lastEventAt?timeText(monitor.lastEventAt):t('暂无记录')],[t('续接排程'),monitor.scheduledFor?timeText(monitor.scheduledFor):t('尚未排程')]]){const item=document.createElement('div'),caption=document.createElement('small'),number=document.createElement('strong');caption.textContent=label;number.textContent=value;item.append(caption,number);el('task-monitor').append(item);}
+ const detail={recovery_held:t('记录的候选暂时无法读取，已保留并停止重复唤醒。该任务出现新的运行事件后会重新检测；不会改向其他对话发送。'),hooks_unavailable:t('无法确认客户端的任务检测能力，请检查插件连接。额度查询正常不代表检测脚本可用。'),hooks_blocked:t('客户端已阻止任务检测脚本。请到设置 → Hooks，审核并信任“Codex 任务续接”的检测脚本。额度读取正常不代表任务记录已启用。'),setup_required:t('先初始化一个全局控制对话；无需在每个目标对话发送设置指令。'),disabled:t('参数和对话选择已保留。监控开关关闭，后续不会自动发送。'),waiting_threshold:t('当前额度尚未低于 ')+monitor.threshold+t('%，暂不入队。只有低额度时实际运行的任务才会记录；勾选的空闲对话不会入队。目前没有恢复排程。'),low_quota:t('额度已低于阈值，但尚无待续接候选。需确认目标范围与检测脚本；目前没有恢复排程。'),pending_unscheduled:t('已有 ')+monitor.pendingCount+t(' 个候选，尚未安排恢复检查，不能保证到时自动续接。'),schedule_record:t('已核验客户端排程已启用，并绑定此控制对话；到时仍需检查额度和原任务状态。')};
  el('task-monitor-detail').textContent=(detail[phase]||t('请刷新并核对初始化、监控开关及排程记录。'))+(monitor.lastProbeError?' '+t('检测失败，请刷新额度并检查客户端连接。'):'')+(monitor.scheduleError?' '+t('排程未生效，请重新检查恢复计划。'):'');
  return taskPhases[phase]||t('状态待核验');
 }
@@ -294,7 +295,7 @@ function taskRender(){
   const row=document.createElement('label');row.className='task-row';const check=document.createElement('input');check.type='checkbox';check.checked=taskChosen.has(item.id);check.disabled=!item.selectable||taskBusy;check.setAttribute('aria-label',t('选择 ')+item.title);
   check.addEventListener('change',()=>{check.checked?taskChosen.add(item.id):taskChosen.delete(item.id);taskControls();});
   const text=document.createElement('div');const title=document.createElement('strong');title.textContent=item.title;const project=document.createElement('small');project.textContent=item.project||t('无本地项目');text.append(title,project);
-  const status=document.createElement('span');status.className='task-badge';status.textContent=!item.selectable?t('不可选'):item.activity==='observed_active'?t('运行活动已记录'):item.activity==='observed_stopped'?t('回合已结束'):t('尚无任务事件');if(item.lastEventAt){status.textContent+=' · '+timeText(item.lastEventAt);status.title=t('事件时间：{time}；发送前仍需原生状态复查。',{time:new Date(item.lastEventAt*1000).toLocaleString(window.TaskResumeI18n.language)});}else if(item.reason)status.title=t(item.reason);row.append(check,text,status);list.append(row);
+  const status=document.createElement('span');status.className='task-badge';status.textContent=!item.selectable?t('不可选'):item.activity==='observed_active'?t('运行活动已记录'):item.activity==='stale_active'?t('活动记录待更新'):item.activity==='observed_stopped'?t('回合已结束'):t('尚无任务事件');if(item.lastEventAt){status.textContent+=' · '+timeText(item.lastEventAt);status.title=t('事件时间：{time}；发送前仍需原生状态复查。',{time:new Date(item.lastEventAt*1000).toLocaleString(window.TaskResumeI18n.language)});}else if(item.reason)status.title=t(item.reason);row.append(check,text,status);list.append(row);
  }
  if(!list.children.length){const empty=document.createElement('p');empty.className='hint';empty.textContent=!taskLoaded&&taskBusy?t('正在读取本地对话…'):taskRows.length?t('没有匹配的对话'):t('没有读到支持的本地对话。');list.append(empty);}
  el('task-more').hidden=!taskNext;taskControls();
@@ -329,7 +330,7 @@ function edited(){hideFeedback();controls();if(saved)setStatus(Object.keys(chang
 el('settings').addEventListener('input',edited);
 document.querySelectorAll('[data-threshold]').forEach(b=>b.addEventListener('click',()=>{el('threshold').value=b.dataset.threshold;edited();}));
 document.querySelectorAll('[data-delay]').forEach(b=>b.addEventListener('click',()=>{el('delayMinutes').value=b.dataset.delay;edited();}));
-el('default-message').addEventListener('click',()=>{el('message').value=t('继续任务');edited();});
+el('default-message').addEventListener('click',()=>{el('message').value=t("请从上次中断的位置衔接，继续完成本对话中尚未完成的工作。沿用原有目标、要求和权限，跳过已经完成的内容；对完成一半的部分，保留已有成果并继续完成。推进剩余修改及必要验证，直至达到原定完成标准，无需额外汇报结果。");edited();});
 el('reset').addEventListener('click',()=>{if(saved)apply(saved);setStatus(t('已撤销修改'));});
 el('settings').addEventListener('submit',async event=>{
  event.preventDefault();if(!ready||busy)return;

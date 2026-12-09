@@ -1,6 +1,7 @@
 """Local stdio MCP server exposing OpenAI structured plugin settings. No network or inference."""
 import argparse
 import json
+import re
 from pathlib import Path
 import sys
 
@@ -15,9 +16,13 @@ import account_binding
 
 VERSION = '1.0.0'
 SETTINGS_CAP = {'readTool': 'settings.read', 'updateTool': 'settings.update'}
-EDITOR_URI = 'ui://task-resume/settings.html'
-LAUNCHER_URI = 'ui://task-resume/launcher.html'
-UI_FILES = {EDITOR_URI: 'settings.html', LAUNCHER_URI: 'launcher.html'}
+UI_REVISION = i18n.resource_revision()
+UI_LOCALE = i18n.language()
+EDITOR_URI = f'ui://task-resume/settings-{UI_REVISION}-{UI_LOCALE}.html'
+LAUNCHER_URI = f'ui://task-resume/launcher-{UI_REVISION}-{UI_LOCALE}.html'
+UI_FILES = {EDITOR_URI: 'settings.html', LAUNCHER_URI: 'launcher.html',
+            'ui://task-resume/settings.html': 'settings.html',
+            'ui://task-resume/launcher.html': 'launcher.html'}
 # The manifest version is fixed. Existing desktop entrypoints can keep a URI
 # from a previous build, so known published resources remain readable.
 for _suffix in ('20261016-bilingual', '20261016-compact-header', '20261018-announcements',
@@ -27,7 +32,9 @@ for _suffix in ('20261016-bilingual', '20261016-compact-header', '20261018-annou
     UI_FILES[f'ui://task-resume/settings-launcher-studio-{_suffix}.html'] = 'launcher.html'
 PROPERTIES = {
     'threshold': {'type': 'number', 'title': '剩余额度低于（%）', 'minimum': 0.01, 'maximum': 99,
-                  'description': '严格低于这个百分比时，记录正在运行的本机任务。默认 2%。'},
+                  'description': '严格低于这个百分比时，记录正在运行的本机任务。默认 10%。'},
+    'followCurrentAccount': {'type': 'boolean', 'title': '自动跟随登录账号',
+                            'description': '切换账号后自动识别，无需重复绑定；已有额度中断候选可使用新账号的额度续接。'},
     'delayMinutes': {'type': 'number', 'title': '额度刷新后等待（分钟）', 'minimum': 1, 'maximum': 60,
                      'description': '默认 2 分钟。例如 19:13 刷新，目标约 19:15。'},
     'message': {'type': 'string', 'title': '自动发送内容', 'minLength': 1, 'maxLength': 12000,
@@ -53,6 +60,7 @@ def read_settings(path):
                     {'kind': 'property', 'property': 'message'}]},
                 {'kind': 'group', 'title': '运行控制', 'items': [
                     {'kind': 'property', 'property': 'checkSeconds'},
+                    {'kind': 'property', 'property': 'followCurrentAccount'},
                     {'kind': 'property', 'property': 'monitoringEnabled'}]}]}
 
 
@@ -133,10 +141,9 @@ def dispatch_raw(method, params, path):
                 'serverInfo': {'name': 'Codex 任务续接设置', 'version': VERSION},
                 'capabilities': {'tools': {}, 'resources': {}, 'experimental': {'openai/settings': SETTINGS_CAP},
                                   'extensions': {'openai/settings': SETTINGS_CAP}}}
-    if method == 'server/discover':
-        return {'resultType': 'complete', 'supportedVersions': ['2026-07-28'],
-                '_meta': {'io.modelcontextprotocol/serverInfo': {'name': 'Codex 任务续接设置', 'version': VERSION}},
-                'capabilities': {'tools': {}, 'resources': {}, 'extensions': {'openai/settings': SETTINGS_CAP}}}
+    # This server implements the initialization-based 2025 protocol. Reject a
+    # modern discovery probe so clients fall back to initialize. Advertising
+    # 2026 discovery without its result envelopes prevents native startup.
     if method == 'ping':
         return {}
     if method == 'tools/list':
@@ -146,16 +153,23 @@ def dispatch_raw(method, params, path):
                                'mimeType': 'text/html;profile=mcp-app'} for uri, filename in UI_FILES.items()]}
     if method == 'resources/read':
         uri = params.get('uri')
-        if uri not in UI_FILES:
+        filename = UI_FILES.get(uri) if isinstance(uri, str) else None
+        # Old pinned entries may retain a previous build's resource URI. Serve
+        # current content without accepting arbitrary paths or external URIs.
+        if filename is None and isinstance(uri, str):
+            previous = re.fullmatch(r'ui://task-resume/(settings|launcher)-[0-9a-f]{16}-(?:zh-CN|en)\.html', uri)
+            if previous:
+                filename = previous.group(1)+'.html'
+        if filename is None:
             raise ValueError('Resource not found')
         return {'contents': [{'uri': uri, 'mimeType': 'text/html;profile=mcp-app',
-            'text': i18n.render(UI_FILES[uri]),
-            '_meta': {'ui': {'prefersBorder': UI_FILES[uri] != 'settings.html',
+            'text': i18n.render(filename, editor_uri=EDITOR_URI),
+            '_meta': {'ui': {'prefersBorder': filename != 'settings.html',
                             'csp': {'connectDomains': [], 'resourceDomains': []}},
                       'openai/ui': {'availableDisplayModes': ['inline', 'fullscreen'],
                                     'preferredDisplayMode': 'inline'},
                       'openai/widgetDescription': 'Codex 任务续接的客户端内设置表单。',
-                      'openai/widgetPrefersBorder': UI_FILES[uri] != 'settings.html',
+                      'openai/widgetPrefersBorder': filename != 'settings.html',
                       'openai/widgetCSP': {'connect_domains': [], 'resource_domains': [],
                                            'redirect_domains': ['https://github.com']}}}]}
     if method == 'tools/call':
@@ -206,7 +220,7 @@ def dispatch_raw(method, params, path):
 def dispatch(method, params, path):
     result = dispatch_raw(method, params, path)
     lang = i18n.language()
-    if method in {'initialize', 'server/discover', 'tools/list'}:
+    if method in {'initialize', 'tools/list'}:
         result = i18n.metadata(result, lang)
     if method == 'tools/call':
         result.setdefault('_meta', {})['task-resume/locale'] = lang

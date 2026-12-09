@@ -1,9 +1,11 @@
 """Desktop hook lifecycle, cached UI resources and durable Windows writes."""
 import json
+import concurrent.futures
 import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -13,11 +15,25 @@ import hook
 import local_catalog
 import recovery_schedule
 import settings_mcp
+import i18n
 import state as core
 from test_behavior import state, observation
 
 
 class ClientCompatibility(unittest.TestCase):
+    def test_first_concurrent_writers_keep_every_durable_update(self):
+        self.save()
+        barrier = threading.Barrier(8)
+        def update(_):
+            barrier.wait(timeout=3)
+            with core.locked(self.path):
+                saved = core.load(self.path)
+                saved['testCounter'] = saved.get('testCounter', 0)+1
+                core.atomic_write(self.path, saved)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as workers:
+            list(workers.map(update, range(8)))
+        self.assertEqual(core.load(self.path)['testCounter'], 8)
+
     def test_windows_system_proxy_is_passed_to_child_without_changing_parent(self):
         with patch.dict(os.environ, {'PATH': 'fixture'}, clear=True), patch.object(hook.os, 'name', 'nt'), \
                 patch.object(hook.urllib.request, 'getproxies', return_value={'https': 'http://127.0.0.1:7897', 'no': 'localhost'}):
@@ -105,6 +121,37 @@ class ClientCompatibility(unittest.TestCase):
             self.assertEqual(result['_meta']['ui']['prefersBorder'], filename != 'settings.html')
         with self.assertRaisesRegex(ValueError, 'Resource not found'):
             settings_mcp.dispatch_raw('resources/read', {'uri': 'ui://task-resume/../../state.json'}, self.path)
+
+    def test_pinned_entry_avoids_old_resource_cache_and_old_links_still_work(self):
+        old_uri = 'ui://task-resume/settings.html'
+        cache = {old_uri: '<button data-threshold="1">1%</button>'}
+        entry = next(t for t in settings_mcp.tools() if t['name'] == 'settings.manage')
+        uri = entry['_meta']['ui']['resourceUri']
+        self.assertNotIn(uri, cache)
+        self.assertEqual(uri, entry['_meta']['openai/outputTemplate'])
+        for saved_uri in (uri, old_uri, 'ui://task-resume/settings-0123456789abcdef-zh-CN.html'):
+            text = settings_mcp.dispatch_raw('resources/read', {'uri': saved_uri}, self.path)['contents'][0]['text']
+            for value in range(1, 5):
+                self.assertNotIn(f'data-threshold="{value}"', text)
+            for value in range(5, 11):
+                self.assertIn(f'data-threshold="{value}"', text)
+        launcher = settings_mcp.dispatch_raw('resources/read', {'uri': settings_mcp.LAUNCHER_URI}, self.path)['contents'][0]['text']
+        self.assertIn(json.dumps(uri), launcher)
+        self.assertNotIn('__TASK_RESUME_EDITOR_URI_JSON__', launcher)
+
+    def test_ui_identity_changes_with_content_and_stays_stable_for_same_build(self):
+        fixture = self.path.parent/'ui-source'
+        for relative in ('ui/settings.html', 'ui/launcher.html', 'ui/translations.json',
+                         'assets/icon.svg', 'server/i18n.py'):
+            target = fixture/relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes((ROOT/relative).read_bytes())
+        before = i18n.resource_revision(fixture)
+        self.assertEqual(before, i18n.resource_revision(fixture))
+        self.assertEqual(before, settings_mcp.UI_REVISION)
+        ui = fixture/'ui/settings.html'
+        ui.write_text(ui.read_text(encoding='utf-8')+'<!-- updated interface -->', encoding='utf-8')
+        self.assertNotEqual(before, i18n.resource_revision(fixture))
 
     def test_temporary_windows_sharing_violation_preserves_atomic_ledger(self):
         self.save()
