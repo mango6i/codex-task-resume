@@ -116,24 +116,29 @@ async function twoRecordedTargets(){
  assert.equal(report.sent.length,2);assert.ok(report.sent.every(item=>item.running));
 }
 async function verifyTimerCorrections(){
- for(const scenario of ['create', 'same-update', 'changed-update']){
+ for(const scenario of ['create', 'same-update', 'changed-update', 'unreserved-create', 'wrong-receipt']){
   const mutations=[];let acknowledgements=0, plans=0;
-  const initial=scenario==='create'?{mode:'create'}:{mode:'update',id:'owned'};
+  const initial=scenario.endsWith('create')?{mode:'create'}:{mode:'update',id:'owned'};
   const tools={
    exec_command:async({cmd})=>{
     const action=cmd.match(/ (plan|finish|ack-arm) --payload-base64 /)[1];
+    const data=JSON.parse(Buffer.from(cmd.match(/ --payload-base64 '([^']+)'$/)[1],'base64').toString('utf8'));
+    if(action==='finish'&&plans)assert.equal(data.expectedId,'owned');
     if(action==='ack-arm'){
+     if(scenario==='create')assert.deepEqual(data,{id:'new-timer',dueAt:200,createToken:'fixture-token'});
      if(++acknowledgements===1)return {exit_code:2,output:'Native wake not yet verified'};
      return {exit_code:0,output:'{}'};
     }
     const replacement=scenario==='changed-update'?{mode:'create'}:initial;
-    const result=action==='plan'?{targets:[]}:{action:'rearm',request:{dueAt:200,arguments:plans++?replacement:initial}};
+    const result=action==='plan'?{targets:[]}:{action:'rearm',request:{dueAt:200,
+      createToken:scenario==='create'?'fixture-token':undefined,arguments:plans++?replacement:initial}};
     return {exit_code:0,output:JSON.stringify(result)};
    },
-   mcp__codex_app__automation_update:async args=>{mutations.push(args);return envelope({automationId:args.id||'new-timer'});}
+   mcp__codex_app__automation_update:async args=>{mutations.push(args);return envelope({automationId:scenario==='wrong-receipt'?'other':args.id||'new-timer'});}
   };
   const report=await run(tools,{python:'python',script:'recovery_fast.py',state:'fixture.json'});
-  assert.deepEqual(mutations,scenario==='same-update'?[initial,initial]:[initial]);
+  assert.deepEqual(mutations,scenario==='same-update'?[initial,initial]:scenario==='unreserved-create'?[]:[initial]);
+  assert.equal(acknowledgements,scenario==='same-update'?2:['unreserved-create','wrong-receipt'].includes(scenario)?0:1);
   assert.equal(report.failures.length,scenario==='same-update'?0:1);
   if(scenario==='create')assert.match(report.failures[0].reason,/check it before creating another/);
  }

@@ -89,7 +89,7 @@ class FastRecovery(unittest.TestCase):
         self.assertEqual(fast.plan(self.s,1220),[])
 
     def test_finish_only_rearms_early_or_truly_exhausted_windows(self):
-        with patch.object(core.recovery_schedule,'request',return_value={'dueAt':1220}) as request:
+        with patch.object(core.recovery_schedule,'request',return_value={'dueAt':1220,'arguments':{'mode':'update'}}) as request:
             self.assertEqual(fast.finish(self.s,'state.json',1100)['action'],'rearm')
             self.assertEqual(request.call_count,1)
         record={'kind':'heartbeat','target_thread_id':'controller','status':'PAUSED','next_run_at':None}
@@ -97,7 +97,7 @@ class FastRecovery(unittest.TestCase):
         with patch.object(core.recovery_schedule,'native_record',return_value=record):
             self.assertEqual(fast.finish(self.s,'state.json',1220)['action'],'none')
             self.s['lastQuota'].update(allowed=False,blockingReset=9000,observedAt=1220)
-            with patch.object(core.recovery_schedule,'request',return_value={'dueAt':9120}):
+            with patch.object(core.recovery_schedule,'request',return_value={'dueAt':9120,'arguments':{'mode':'update'}}):
                 self.assertEqual(fast.finish(self.s,'state.json',1220)['action'],'rearm')
             self.s['excluded']=['task']
             self.assertEqual(fast.finish(self.s,'state.json',1220)['action'],'none')

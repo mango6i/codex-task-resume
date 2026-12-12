@@ -242,7 +242,7 @@ def handle(path, payload, usage_provider=read_usage, now=None):
             core.atomic_write(path, s)
             return None
         try:
-            plan = recovery_schedule.request(s, path, now)
+            plan = core.prepare_arm(s, path, now)
         except ValueError as error:
             s['scheduleError'] = str(error)
             core.atomic_write(path, s)
@@ -279,14 +279,16 @@ def handle(path, payload, usage_provider=read_usage, now=None):
                    'After confirmed native update success, run this argv: '
                    +json.dumps(['python', str(Path(__file__).with_name('state.py')), '--state', str(path),
                                 'set-automation', '--id', str(plan['arguments'].get('id', '<returned automationId>')),
-                                '--due-at', str(due)], ensure_ascii=False)+'. '
+                                '--due-at', str(due)] + (['--create-token', plan['createToken']]
+                                    if 'createToken' in plan else []), ensure_ascii=False)+'. '
                    'Only helper success verifies the actual ACTIVE timer, controller and next wake. '
                    'If timing is early, run arm-plan again for corrected arguments, update the SAME timer '
                    'and re-verify, with at most two corrections; preserve original dueAt. '
                    'On failure retain the queue and report incomplete scheduling once. '
                    'If and only if native automation_update explicitly reports this exact timer ID does not exist, '
                    'run state.py forget-missing-automation --id that-ID --confirmed-missing, then arm-plan '
-                   'and create the replacement once. Never do this for a timeout or ambiguous update result. '
+                   'and create the replacement once. Use the new createToken for set-automation. '
+                   'Never do this for a timeout or ambiguous update result; check recovery-status instead. '
                    'On success return immediately to the user task without routine quota commentary. '
                    'The eventual check must pause if no eligible captured quota-interrupted turn remains.')
         return {'hookSpecificOutput': {'hookEventName': event_name, 'additionalContext': context}}

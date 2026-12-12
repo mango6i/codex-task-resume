@@ -25,7 +25,7 @@ python <state.py> --state <state.json> status
 python <state.py> --state <state.json> recovery-status
 python <state.py> --state <state.json> arm-plan
 python <state.py> --state <state.json> observe --input <observation.json>
-python <state.py> --state <state.json> set-automation --id <verified-id> --due-at <Unix-seconds>
+python <state.py> --state <state.json> set-automation --id <verified-id> --due-at <Unix-seconds> [--create-token <createToken>]
 python <state.py> --state <state.json> reserve --thread <id> --window <windowKey> --input <fresh-observation.json>
 python <state.py> --state <state.json> commit --token <token> --outcome sent
 python <state.py> --state <state.json> commit --token <token> --outcome uncertain
@@ -85,7 +85,12 @@ Use native structured `automation_update` with `arm-plan`'s prepared arguments. 
 
 `recovery-status` is read-only and returns current ownership, saved scope/threshold/delay, exclusions and pending captured turns. Routine recovery instead uses `recovery_fast.py bootstrap` and its native-tool runner in the current functions session. It checks only recorded IDs and native state/error flags, reserves immediately before sending and commits immediately afterward. It never reads chat history or scans all chats. A native completed turn or final-answer flag skips the candidate; an exact-turn native usage-limit error provides interruption evidence without interpreting project text. A new target turn must be verified before reporting execution; a controller wake or delivery receipt alone does not establish it.
 
-The detector persists an arm lease to avoid several active chats scheduling the same wake. The native skill must still search matching existing automations before create, because a process can fail after creating a schedule but before saving its ID.
+The detector, `arm-plan` and fast runner persist a one-shot reservation **before** handing out create arguments. Unlike the short hook lease it does not expire. Use `recovery-status` for inspection, not `arm-plan`. Still check for an existing matching native timer before creating one (e.g. after upgrading from an older plugin). Submit only `arguments` to the native tool. For a create, pass the separate `createToken` to local `set-automation` only.
+
+If creation or acknowledgement was interrupted, do not issue another create. Inspect `pendingTimerCreate` in `recovery-status` on the original account/controller. Wait until the original operation has stopped. Check the native result and matching recovery timers:
+- For a single confirmed matching timer, use `set-automation --id ID --due-at ORIGINAL_DUE_AT --create-token TOKEN` with the reservation's dueAt and token. If ownership is verified but timing is wrong, obtain a new plan and update that same ID. If no eligible work remains, pause the verified native timer rather than rearming it.
+- Only after explicitly confirming no timer was created or remains, use `state.py forget-unconfirmed-create --token TOKEN --confirmed-missing` with that exact reservation, then request a fresh plan if needed. This releases the local reservation only; it never deletes native timers or queued tasks. Never release based on a timeout, a missing local row, or an ambiguous account or timer. If uncertain, retain the queue and report the blocker.
+- For an already saved `automationId`, a missing metadata row never authorizes a new create. Only a confirmed native not-found result for that ID permits `forget-missing-automation --id ID --confirmed-missing`.
 
 Only work already recorded strictly below the saved threshold requests arming at UserPromptSubmit or PostToolUse. Healthy work and quota exactly at the threshold never prepare a timer. A fresh quota window must not move a recorded turn's original check forward. If no eligible captured turn remains at the wake, pause rather than keeping daily empty runs. Native timer verification rejects an empty queue, including an old healthy-work prearm.
 

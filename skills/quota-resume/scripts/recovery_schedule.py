@@ -166,8 +166,12 @@ def request(s, state_path, now, database=None):
     if (q.get('accountId') == s['accountId'] and 0 <= now-q.get('observedAt', 0) <= 90
             and not q.get('allowed') and q.get('blockingReset', 0) > now):
         due = max(due, q['blockingReset']+s['settings']['delaySeconds'])
+    if s.get('pendingTimerCreate') is not None:
+        raise ValueError('Unconfirmed recovery timer create; check recovery-status before retrying')
     identifier = s.get('automationId')
     record = native_record(identifier, database) if identifier else None
+    if identifier and not record:
+        raise ValueError('Saved recovery timer not visible; confirm the exact ID is missing before replacing it')
     if record and (record['kind'] != 'heartbeat' or record['target_thread_id'] != s['controllerId']):
         raise ValueError('Saved timer belongs to another workflow; no update authorized')
     last_run = (record or {}).get('last_run_at')

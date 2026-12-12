@@ -1,4 +1,5 @@
 """Regressions from a viewed-but-paused timer and rejected update arguments."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import json
 import os
@@ -7,6 +8,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -268,6 +270,149 @@ class RecoverySchedule(unittest.TestCase):
     def test_early_native_wake_does_not_suppress_required_rearming(self):
         self.change(status='ACTIVE',last_run_at=1219000,next_run_at=87620000,next_run_nominal_at=87920000)
         self.assertFalse(timers.request(self.s,self.path,1221,self.db)['recentRecoveryWake'])
+
+
+class DurableTimerCreate(unittest.TestCase):
+    """Separate helper processes share only a synthetic queue and native store."""
+    change = RecoverySchedule.change
+
+    def setUp(self):
+        RecoverySchedule.setUp(self)
+        self.now = int(time.time())
+        self.s = state()
+        core.observe(self.s, observation(self.now, reset=self.now+500), self.now)
+        core.atomic_write(self.path, self.s)
+        self.due = self.now+620
+
+    def invoke(self, script, *args):
+        return subprocess.run([sys.executable, str(ROOT/'skills/quota-resume/scripts'/script),
+            '--state', str(self.path), *args], env={**os.environ, 'CODEX_HOME': self.temp.name},
+            capture_output=True, text=True, encoding='utf-8', timeout=15)
+
+    def call(self, script, *args, error=None):
+        result = self.invoke(script, *args)
+        if error:
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn(error, result.stderr)
+        else:
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)
+
+    def finish(self, **kwargs):
+        return self.call('recovery_fast.py', 'finish', **kwargs)
+
+    def ack(self, plan, error=None, **changes):
+        payload = {'id': 'existing', 'dueAt': plan['dueAt'], 'createToken': plan.get('createToken')}
+        return self.call('recovery_fast.py', 'ack-arm', '--json',
+                         json.dumps({**payload, **changes}), error=error)
+
+    def set_wake(self, offset=0):
+        self.change(status='ACTIVE', next_run_at=(self.due+offset)*1000,
+                    next_run_nominal_at=self.due*1000)
+
+    def test_early_created_timer_survives_restart_and_rearms_same_id_only(self):
+        initial = self.finish()['request']
+        self.assertEqual(initial['arguments']['mode'], 'create')
+        self.assertNotIn('createToken', initial['arguments'])
+        self.set_wake(-30)
+        self.ack(initial, 'too early')
+        saved = core.load(self.path)
+        self.assertEqual(saved['automationId'], 'existing')
+        self.assertIsNone(saved.get('scheduledFor'))
+        self.assertNotIn('pendingTimerCreate', saved)
+        correction = self.finish()['request']
+        self.assertEqual(correction['arguments']['mode'], 'update')
+        self.assertEqual(correction['arguments']['id'], 'existing')
+        self.assertGreater(correction['nominalAt'], self.due)
+        self.set_wake()
+        self.assertTrue(self.ack(correction)['armed'])
+        self.assertEqual(core.load(self.path)['scheduledFor'], self.due)
+        self.assertEqual(core.load(self.path)['queue'], self.s['queue'])
+        self.change(id='invisible')
+        self.finish(error='not visible')
+
+    def test_unknown_native_receipt_never_replays_and_can_be_reconciled(self):
+        initial = self.finish()['request']
+        self.change(id='not-visible')
+        self.ack(initial, 'missing')
+        claim = self.call('state.py', 'recovery-status')['pendingTimerCreate']
+        self.assertEqual(claim['candidateId'], 'existing')
+        self.assertIsNone(core.load(self.path)['automationId'])
+        self.finish(error='Unconfirmed')
+        self.call('state.py', 'arm-plan', error='Unconfirmed')
+        self.change(id='existing')
+        self.set_wake()
+        self.call('state.py', 'forget-unconfirmed-create', '--token', claim['token'],
+                  '--confirmed-missing', error='still exists')
+        self.ack(initial, 'Unmatched', id='other')
+        self.ack(initial, 'Unmatched', createToken='stale')
+        self.ack(initial, 'Unmatched', dueAt=self.due+1)
+        self.call('state.py', 'set-automation', '--id', 'existing', '--due-at', str(self.due),
+                  '--create-token', claim['token'])
+        self.assertNotIn('pendingTimerCreate', core.load(self.path))
+        self.assertEqual(self.finish()['request']['arguments']['mode'], 'update')
+
+    def test_foreign_receipt_cannot_bind_or_be_replayed(self):
+        initial = self.finish()['request']
+        self.set_wake()
+        self.change(target_thread_id='someone-else')
+        before = self.db.read_bytes()
+        self.ack(initial, 'another conversation')
+        self.assertIsNone(core.load(self.path)['automationId'])
+        self.finish(error='Unconfirmed')
+        self.call('state.py', 'forget-unconfirmed-create', '--token', initial['createToken'],
+                  '--confirmed-missing')
+        self.assertEqual(self.db.read_bytes(), before)
+        self.assertNotIn('pendingTimerCreate', core.load(self.path))
+
+    def test_interrupted_create_requires_exact_manual_release_before_next_attempt(self):
+        initial = self.call('state.py', 'arm-plan')['request']
+        self.finish(error='Unconfirmed')
+        release = ('state.py', 'forget-unconfirmed-create', '--token')
+        self.call(*release, initial['createToken'], error='confirmation')
+        self.call(*release, 'obsolete', '--confirmed-missing', error='confirmation')
+        self.call(*release, initial['createToken'], '--confirmed-missing')
+        retry = self.finish()['request']
+        self.assertNotEqual(retry['createToken'], initial['createToken'])
+        self.set_wake()
+        self.ack(initial, 'Unmatched')
+        self.assertTrue(self.ack(retry)['armed'])
+        self.assertEqual(core.load(self.path)['queue'], self.s['queue'])
+
+    def test_unacknowledged_hook_create_is_not_reissued_after_lease_expires(self):
+        payload = {'session_id': 'task', 'turn_id': 'work-turn', 'hook_event_name': 'UserPromptSubmit',
+                   'prompt': 'Fixture only'}
+        usage = observation(self.now, reset=self.now+500)['usage']
+        result = hook.handle(self.path, payload, lambda: usage, self.now)
+        claim = core.load(self.path)['pendingTimerCreate']
+        self.assertIn(claim['token'], result['hookSpecificOutput']['additionalContext'])
+        self.assertIsNone(hook.handle(self.path, payload, lambda: usage, self.now+130))
+        self.finish(error='Unconfirmed')
+        self.assertEqual(core.load(self.path)['pendingTimerCreate'], claim)
+
+    def test_create_plan_cannot_escape_failed_persistence_or_stale_update_retry(self):
+        self.call('recovery_fast.py', 'finish', '--json', '{"expectedId":"retired"}', error='changed')
+        with patch.object(core, 'atomic_write', side_effect=OSError('fixture disk unavailable')):
+            with self.assertRaises(OSError):
+                core.prepare_arm(core.load(self.path), self.path, self.now)
+        self.assertNotIn('pendingTimerCreate', core.load(self.path))
+        self.assertEqual(self.finish()['request']['arguments']['mode'], 'create')
+
+    def test_concurrent_creates_only_return_one_plan_and_cannot_cross_accounts(self):
+        with ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(lambda _: self.invoke('recovery_fast.py', 'finish'), range(2)))
+        self.assertEqual(sorted(r.returncode for r in results), [0, 2])
+        self.assertIn('Unconfirmed', next(r.stderr for r in results if r.returncode))
+        initial = json.loads(next(r.stdout for r in results if not r.returncode))['request']
+        self.set_wake()
+        saved = core.load(self.path)
+        saved['accountId'] = 'different'
+        core.atomic_write(self.path, saved)
+        self.ack(initial, 'Unmatched')
+        self.call('state.py', 'forget-unconfirmed-create', '--token', initial['createToken'],
+                  '--confirmed-missing', error='confirmation')
+        self.finish(error='Unconfirmed')
+        self.assertIsNone(core.load(self.path)['automationId'])
 
 
 if __name__ == '__main__':

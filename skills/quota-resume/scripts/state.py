@@ -4,6 +4,7 @@ import contextlib
 import json
 import math
 import os
+import re
 from pathlib import Path
 import sys
 import time
@@ -394,6 +395,59 @@ def reserve(s, obs, thread, window, now):
     return {'accepted': True, 'token': token, 'threadId': thread, 'hostId': 'local', 'message': item['reservedMessage']}
 
 
+def prepare_arm(s, path, now):
+    """Called under locked(path). Persist intent before exposing any native create."""
+    plan = recovery_schedule.request(s, path, now)
+    if plan and plan['arguments']['mode'] == 'create':
+        token = uuid.uuid4().hex
+        s['pendingTimerCreate'] = {'token': token, 'requestedAt': now, 'dueAt': plan['dueAt'],
+                                   'accountId': s['accountId'], 'controllerId': s['controllerId']}
+        # A lost response (including a process crash) is not evidence of failure.
+        # This reservation is deliberately independent of the short hook lease.
+        atomic_write(path, s)
+        plan['createToken'] = token
+    return plan
+
+
+def confirm_arm(s, path, identifier, due, now, create_token=None):
+    """Verify fast and manual receipts identically. Caller holds the state lock."""
+    number(due, 'due-at', 1)
+    if not isinstance(identifier, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', identifier):
+        raise ValueError('Invalid native timer identity')
+    claim = s.get('pendingTimerCreate')
+    if claim is not None or create_token is not None:
+        if (not claim or not create_token or claim['token'] != create_token
+                or claim['accountId'] != s['accountId'] or claim['controllerId'] != s['controllerId']
+                or claim['dueAt'] != due or claim.get('candidateId', identifier) != identifier):
+            raise ValueError('Unmatched recovery create receipt; check recovery-status')
+        claim['candidateId'] = identifier
+    elif s.get('automationId') and s['automationId'] != identifier:
+        raise ValueError('Recovery update receipt does not match the saved timer')
+    try:
+        timing = recovery_schedule.verify(s, identifier, due, now)
+    except ValueError as error:
+        try:
+            record = recovery_schedule.native_record(identifier)
+        except ValueError:
+            record = None
+        if (record and record['kind'] == 'heartbeat'
+                and record['target_thread_id'] == s['controllerId']):
+            # The ID is owned, not necessarily correctly timed. Never promote
+            # an unverified ID when native metadata is absent or ambiguous.
+            s['automationId'] = identifier
+            s.pop('pendingTimerCreate', None)
+        if claim:
+            s.update(scheduledFor=None, scheduleWakeAt=None, scheduleVerifiedAt=None)
+        s.update(scheduleError=str(error), armLeaseUntil=0, nextArmAfter=now+60)
+        atomic_write(path, s)
+        raise
+    s.pop('pendingTimerCreate', None)
+    s.update(automationId=identifier, scheduledFor=due, prearmResetAt=None,
+             scheduleWakeAt=timing['wakeAt'], scheduleVerifiedAt=now,
+             scheduleError=None, armRequest=None, armLeaseUntil=0, nextArmAfter=0)
+    return {'automationId': identifier, 'scheduledFor': due, **timing}
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--state', type=Path)
@@ -427,6 +481,10 @@ def main():
     automation = subs.add_parser('set-automation')
     automation.add_argument('--id', required=True)
     automation.add_argument('--due-at', type=float, required=True)
+    automation.add_argument('--create-token')
+    release = subs.add_parser('forget-unconfirmed-create')
+    release.add_argument('--token', required=True)
+    release.add_argument('--confirmed-missing', action='store_true')
     missing = subs.add_parser('forget-missing-automation')
     missing.add_argument('--id', required=True)
     missing.add_argument('--confirmed-missing', action='store_true')
@@ -513,6 +571,7 @@ def main():
                 scope = s.get('selection', {'mode': 'automatic', 'threads': {}})
                 result = {'enabled': s['enabled'], 'accountId': s['accountId'],
                     'controllerId': s['controllerId'], 'automationId': s.get('automationId'),
+                    'pendingTimerCreate': s.get('pendingTimerCreate'),
                     'settings': {k: s['settings'][k] for k in ('limitId', 'threshold', 'delaySeconds')},
                     'scope': {'mode': scope['mode'], 'threadIds': list(scope['threads']) if scope['mode'] == 'selected' else []},
                     'excluded': s['excluded'],
@@ -521,7 +580,7 @@ def main():
                         'dueAt': recovery_schedule.due_at(s, item)}
                         for key, item in s['queue'].items() if item.get('status') == 'pending']}
             elif args.command == 'arm-plan':
-                result = {'request': recovery_schedule.request(s, path, now)}
+                result = {'request': prepare_arm(s, path, now)}
             elif args.command == 'disable':
                 s['enabled'] = False
                 s['monitoringRequested'] = False
@@ -530,34 +589,21 @@ def main():
             elif args.command == 'set-automation':
                 if not s['enabled']:
                     raise ValueError('Monitor is disabled')
-                number(args.due_at, 'due-at', 1)
-                try:
-                    timing = recovery_schedule.verify(s, args.id, args.due_at, now)
-                except ValueError as error:
-                    try:
-                        record = recovery_schedule.native_record(args.id)
-                    except ValueError:
-                        record = None
-                    if (record and record['kind'] == 'heartbeat'
-                            and record['target_thread_id'] == s['controllerId']):
-                        # A confirmed create can have an early native wake.
-                        # Keep its identity for correction without claiming a
-                        # successfully verified schedule or creating a duplicate.
-                        s['automationId'] = args.id
-                    s['scheduleError'] = str(error)
-                    s['armLeaseUntil'] = 0
-                    s['nextArmAfter'] = now+60
-                    atomic_write(path, s)
-                    raise
-                s['automationId'] = args.id
-                s['scheduledFor'] = args.due_at
-                s['prearmResetAt'] = None
-                s['scheduleWakeAt'] = timing['wakeAt']
-                s['scheduleVerifiedAt'] = now
-                s['scheduleError'] = None
-                s['armRequest'] = None
-                s['armLeaseUntil'] = 0
-                result = {'automationId': args.id, 'scheduledFor': args.due_at, **timing}
+                result = confirm_arm(s, path, args.id, args.due_at, now, args.create_token)
+            elif args.command == 'forget-unconfirmed-create':
+                claim = s.get('pendingTimerCreate')
+                if (not args.confirmed_missing or not claim or claim['token'] != args.token
+                        or claim['accountId'] != s['accountId'] or claim['controllerId'] != s['controllerId']
+                        or s.get('automationId')):
+                    raise ValueError('Exact pending create and explicit missing-timer confirmation required')
+                candidate = claim.get('candidateId')
+                record = recovery_schedule.native_record(candidate) if candidate else None
+                if record and record['kind'] == 'heartbeat' and record['target_thread_id'] == s['controllerId']:
+                    raise ValueError('Recovery timer still exists; reconcile its exact ID instead')
+                s.pop('pendingTimerCreate')
+                s.update(armRequest=None, armLeaseUntil=0, nextArmAfter=0, scheduleError=None)
+                event(s, now, 'timer_create_confirmed_missing', requestedAt=claim['requestedAt'])
+                result = {'released': True}
             elif args.command == 'forget-missing-automation':
                 if not args.confirmed_missing or s.get('automationId') != args.id:
                     raise ValueError('Exact native missing-timer confirmation is required')
