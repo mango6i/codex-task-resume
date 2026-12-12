@@ -114,6 +114,16 @@ class ClientCompatibility(unittest.TestCase):
                                       lambda: self.fail('Subagent cannot probe parent'), 1000))
         self.assertEqual(self.path.read_bytes(), original)
 
+    def test_installer_scopes_health_and_verifies_all_runtime_scripts(self):
+        install = (ROOT/'install.ps1').read_text(encoding='utf-8-sig')
+        self.assertIn('TASK_RESUME_PLUGIN_ID="$($sourceManifest.name)@$($market.name)"', install)
+        section = install.split('$installedFile = Join-Path $installedCache', 1)[0].rsplit('foreach ($relative in @(', 1)[1]
+        runtime = ROOT/'skills/quota-resume/scripts'
+        for path in sorted(runtime.iterdir()):
+            if path.suffix in {'.py', '.js'}:
+                with self.subTest(path=path.name):
+                    self.assertIn("'" + str(path.relative_to(ROOT)).replace('/', chr(92)) + "'", section)
+
     def test_all_known_cached_templates_remain_readable(self):
         for uri, filename in settings_mcp.UI_FILES.items():
             result = settings_mcp.dispatch_raw('resources/read', {'uri': uri}, self.path)['contents'][0]

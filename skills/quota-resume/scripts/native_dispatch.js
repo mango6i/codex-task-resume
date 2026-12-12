@@ -169,14 +169,23 @@ try {
     for (let attempt = 0; attempt < 3; attempt++) {
       const request = final.request;
       if (!request) throw Error('Recovery re-arm plan unavailable');
+      if (request.arguments.mode === 'create' && !request.createToken)
+        throw Error('Missing durable recovery create reservation; no timer created');
       const result = decode(await tools.mcp__codex_app__automation_update(request.arguments));
+      if (request.arguments.mode === 'update' && request.arguments.id !== result.automationId)
+        throw Error('Unmatched recovery timer update receipt; check the saved timer');
       try {
-        await local('ack-arm', {id: result.automationId, dueAt: request.dueAt});
+        await local('ack-arm', {id: result.automationId, dueAt: request.dueAt, createToken: request.createToken});
         break;
       } catch (error) {
+        // Native create already returned success. If its acknowledgement
+        // cannot be verified, another create could start a duplicate timer.
+        if (request.arguments.mode === 'create')
+          throw Error('New recovery timer could not be verified; check it before creating another: ' + String(error));
         if (attempt === 2) throw error;
-        final = await local('finish');
-        if (final.action !== 'rearm') throw error;
+        final = await local('finish', {expectedId: request.arguments.id});
+        const next = final.request?.arguments;
+        if (final.action !== 'rearm' || next?.mode !== 'update' || next.id !== request.arguments.id) throw error;
       }
     }
   }

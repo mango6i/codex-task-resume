@@ -119,7 +119,9 @@ def finish(s, path, now):
                and 0 <= now-q.get('observedAt', 0) <= 90
                and not q.get('allowed') and q.get('blockingReset', 0) > now)
     if s['enabled'] and (early or blocked):
-        return {'action': 'rearm', 'request': core.recovery_schedule.request(s, path, now)}
+        return {'action': 'rearm', 'request': core.prepare_arm(s, path, now)}
+    if s.get('pendingTimerCreate') is not None:
+        raise ValueError('Unconfirmed recovery timer create; check recovery-status before pausing')
     identifier = s.get('automationId')
     record = core.recovery_schedule.native_record(identifier) if identifier else None
     if not record:
@@ -187,6 +189,8 @@ def main():
             core.event(s, now, payload['outcome'], threadId=item['threadId'])
             result = {'status': payload['outcome']}
         elif args.action == 'finish':
+            if 'expectedId' in payload and payload['expectedId'] != s.get('automationId'):
+                raise ValueError('Recovery timer changed; do not retry the update')
             result = finish(s, path, now)
         elif args.action == 'ack-pause':
             record = core.recovery_schedule.native_record(s['automationId'])
@@ -196,9 +200,9 @@ def main():
                 s.update(scheduledFor=None, scheduleWakeAt=None, prearmResetAt=None, armLeaseUntil=0)
             result = {'paused': True}
         elif args.action == 'ack-arm':
-            timing = core.recovery_schedule.verify(s, payload['id'], payload['dueAt'], now)
-            s.update(automationId=payload['id'], scheduledFor=payload['dueAt'], scheduleWakeAt=timing['wakeAt'],
-                     scheduleVerifiedAt=now, scheduleError=None, armRequest=None, armLeaseUntil=0)
+            if not payload.get('createToken') and not s.get('automationId'):
+                raise ValueError('Missing recovery create receipt; check recovery-status')
+            core.confirm_arm(s, path, payload['id'], payload['dueAt'], now, payload.get('createToken'))
             result = {'armed': True}
         if args.action not in {'plan', 'finish'}:
             core.atomic_write(path, s)
