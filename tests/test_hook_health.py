@@ -1,4 +1,5 @@
 """Do not report a connected quota worker as a ready task detector."""
+import os
 import unittest
 from unittest.mock import patch
 import hook_health
@@ -6,8 +7,8 @@ import local_catalog
 from test_behavior import state, observation
 
 
-def report(trust='trusted', enabled=True):
-    return {'data': [{'hooks': [{'pluginId': 'skillhub-quota-resume@skillhub-local',
+def report(trust='trusted', enabled=True, plugin_id='skillhub-quota-resume@skillhub-local'):
+    return {'data': [{'hooks': [{'pluginId': plugin_id,
         'eventName': event, 'enabled': enabled, 'trustStatus': trust} for event in hook_health._events],
         'errors': []}]}
 
@@ -28,6 +29,17 @@ class HookHealth(unittest.TestCase):
         r = report()
         r['data'][0]['hooks'].pop()
         self.assertEqual(hook_health.classify(r)['status'], 'unavailable')
+
+    def test_custom_marketplace_reports_only_the_installed_hooks(self):
+        custom = 'skillhub-quota-resume@custom-local'
+        owned = report('modified', plugin_id=custom)
+        default = report()
+        combined = {'data': owned['data'] + default['data']}
+        with patch.dict(os.environ, {'TASK_RESUME_PLUGIN_ID': custom}):
+            self.assertEqual(hook_health.classify(combined),
+                             {'status': 'review_required', 'reviewCount': 7})
+            self.assertEqual(hook_health.classify(default)['status'], 'unavailable')
+            self.assertEqual(hook_health.classify(report(plugin_id=custom))['status'], 'trusted')
 
     def test_refresh_is_bounded_cached_and_uses_only_hook_metadata(self):
         calls = []

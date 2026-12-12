@@ -115,4 +115,27 @@ async function twoRecordedTargets(){
  assert.equal(quotaReads,3);assert.equal(report.failures.length,0);
  assert.equal(report.sent.length,2);assert.ok(report.sent.every(item=>item.running));
 }
-(async()=>{for(const kind of ['success','rejected','uncertain','process_failure','quota_retry','status_retry','quota_unavailable','quota_fallback','stale_fallback','missing','embedded_retry','slow_observation'])await scenario(kind);await twoRecordedTargets();console.log('Native dispatcher: recorded targets, persistent holds, embedded retries, stale parallel reads, exact text and send-once verified.');})().catch(e=>{console.error(e);process.exitCode=1;});
+async function verifyTimerCorrections(){
+ for(const scenario of ['create', 'same-update', 'changed-update']){
+  const mutations=[];let acknowledgements=0, plans=0;
+  const initial=scenario==='create'?{mode:'create'}:{mode:'update',id:'owned'};
+  const tools={
+   exec_command:async({cmd})=>{
+    const action=cmd.match(/ (plan|finish|ack-arm) --payload-base64 /)[1];
+    if(action==='ack-arm'){
+     if(++acknowledgements===1)return {exit_code:2,output:'Native wake not yet verified'};
+     return {exit_code:0,output:'{}'};
+    }
+    const replacement=scenario==='changed-update'?{mode:'create'}:initial;
+    const result=action==='plan'?{targets:[]}:{action:'rearm',request:{dueAt:200,arguments:plans++?replacement:initial}};
+    return {exit_code:0,output:JSON.stringify(result)};
+   },
+   mcp__codex_app__automation_update:async args=>{mutations.push(args);return envelope({automationId:args.id||'new-timer'});}
+  };
+  const report=await run(tools,{python:'python',script:'recovery_fast.py',state:'fixture.json'});
+  assert.deepEqual(mutations,scenario==='same-update'?[initial,initial]:[initial]);
+  assert.equal(report.failures.length,scenario==='same-update'?0:1);
+  if(scenario==='create')assert.match(report.failures[0].reason,/check it before creating another/);
+ }
+}
+(async()=>{for(const kind of ['success','rejected','uncertain','process_failure','quota_retry','status_retry','quota_unavailable','quota_fallback','stale_fallback','missing','embedded_retry','slow_observation'])await scenario(kind);await twoRecordedTargets();await verifyTimerCorrections();console.log('Native dispatcher: recorded targets, persistent holds, embedded retries, stale parallel reads, exact text and send-once verified.');})().catch(e=>{console.error(e);process.exitCode=1;});

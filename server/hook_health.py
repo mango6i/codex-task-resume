@@ -1,5 +1,6 @@
 """Read native hook trust metadata only; never grant trust or inspect chats."""
 from pathlib import Path
+import os
 import threading
 import time
 
@@ -9,9 +10,10 @@ _events = {'userPromptSubmit', 'preToolUse', 'postToolUse', 'stop', 'interrupt',
 
 
 def classify(result):
+    installed_id = os.environ.get('TASK_RESUME_PLUGIN_ID') or 'skillhub-quota-resume@skillhub-local'
     groups = result.get('data', [])
     hooks = [h for g in groups for h in g.get('hooks', [])
-             if h.get('pluginId') == 'skillhub-quota-resume@skillhub-local']
+             if h.get('pluginId') == installed_id]
     if any(g.get('errors') for g in groups) or not _events.issubset({h.get('eventName') for h in hooks}):
         return {'status': 'unavailable', 'reviewCount': 0}
     review = [h for h in hooks if h.get('trustStatus') not in {'trusted', 'managed'}]

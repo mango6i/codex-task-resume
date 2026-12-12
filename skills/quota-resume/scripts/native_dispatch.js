@@ -174,9 +174,14 @@ try {
         await local('ack-arm', {id: result.automationId, dueAt: request.dueAt});
         break;
       } catch (error) {
+        // Native create already returned success. If its acknowledgement
+        // cannot be verified, another create could start a duplicate timer.
+        if (request.arguments.mode === 'create')
+          throw Error('New recovery timer could not be verified; check it before creating another: ' + String(error));
         if (attempt === 2) throw error;
         final = await local('finish');
-        if (final.action !== 'rearm') throw error;
+        const next = final.request?.arguments;
+        if (final.action !== 'rearm' || next?.mode !== 'update' || next.id !== request.arguments.id) throw error;
       }
     }
   }

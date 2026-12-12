@@ -89,7 +89,7 @@ try {
     $mcpConfig.mcpServers.quota_settings.command = $pythonCommand.Source
     $mcpConfig.mcpServers.quota_settings.args = @((Join-Path $pluginRoot 'server\settings_mcp.py'))
     $mcpConfig.mcpServers.quota_settings.cwd = $pluginRoot
-    $mcpConfig.mcpServers.quota_settings | Add-Member -NotePropertyName env -NotePropertyValue @{TASK_RESUME_CODEX=$codexCommand.Source} -Force
+    $mcpConfig.mcpServers.quota_settings | Add-Member -NotePropertyName env -NotePropertyValue @{TASK_RESUME_CODEX=$codexCommand.Source; TASK_RESUME_PLUGIN_ID="$($sourceManifest.name)@$($market.name)"} -Force
     [IO.File]::WriteAllText((Join-Path $stageRoot '.mcp.json'), ($mcpConfig | ConvertTo-Json -Depth 20), $utf8)
     & $pythonCommand.Source (Join-Path $stageRoot 'server\i18n.py') --manifest (Join-Path $stageRoot '.codex-plugin\plugin.json')
     if ($LASTEXITCODE -ne 0) { throw 'Plugin display-language preparation failed; previous installation preserved.' }
@@ -114,6 +114,7 @@ try {
             'skills\quota-resume\scripts\hook.py', 'skills\quota-resume\scripts\preferences.py',
             'skills\quota-resume\scripts\account_follow.py',
             'skills\quota-resume\scripts\recovery_schedule.py', 'skills\quota-resume\SKILL.md',
+            'skills\quota-resume\scripts\recovery_fast.py', 'skills\quota-resume\scripts\native_dispatch.js',
             'skills\quota-resume\scripts\runtime_paths.py',
             'skills\quota-resume\references\orchestration.md')) {
         $installedFile = Join-Path $installedCache $relative
