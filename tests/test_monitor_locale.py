@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import re
 import sys
 import tempfile
 import time
@@ -136,6 +137,19 @@ class Locale(unittest.TestCase):
             self.assertNotIn('<script src=', text)
             self.assertNotIn('19*3600', text)
             self.assertIn('live-reset', text)
+
+    def test_management_messages_translate_without_losing_dynamic_values(self):
+        page = (ROOT/'ui/settings.html').read_text(encoding='utf-8')
+        # Look in the source, as rendered resources also contain the full dictionary.
+        keys = set(re.findall(r"""\bt\(['"]([^'"]+)['"]""", page))
+        keys.add('续接范围已在其他窗口更改，请刷新后核对并重新保存。')
+        for key in keys:
+            if not re.search(r'[\u4e00-\u9fff]', key):
+                continue
+            with self.subTest(key=key):
+                translated = i18n.text(key, 'en')
+                self.assertNotRegex(translated, r'[\u4e00-\u9fff]')
+                self.assertCountEqual(re.findall(r'\{\w+\}', key), re.findall(r'\{\w+\}', translated))
 
     def test_installed_details_localize_without_changing_identity_or_author(self):
         with tempfile.TemporaryDirectory() as td:

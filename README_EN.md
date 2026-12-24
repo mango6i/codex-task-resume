@@ -13,14 +13,27 @@ Version **1.0 · Preview** · Author [果果](https://github.com/mango6i) · [MI
 
 > **Before use:** a native recovery check must be scheduled in advance. If quota is exhausted before scheduling, an automatic wake is not guaranteed. A complete real exhaustion, reset, wake and send cycle remains unverified; later quota windows also need a correctly timed schedule.
 
-## December 9, 2026 update
+## December 24, 2026 update
+
+- A missed check from an older window no longer pulls a new check ahead of the reset when the original account has low quota. Late scheduling preserves the configured delay without adding a second full minute before an upcoming deadline.
+- The most recently due window takes priority. The plugin can check the next task while confirming whether the preceding delivery started a new turn. Each send still requires its own live quota and interruption checks.
+- Conversation management now shows a timeline for the latest confirmed delivery. Only recorded timestamps are shown.
+
+## December 13, 2026 update
+
+- Record running work strictly below the threshold. With account following enabled, available credit on a different confirmed login permits an earlier check. Returning to the original login restores the original reset time plus the current delay.
+- See pending and held tasks separately, with reasons and the verified wake time. Concurrent scope edits keep the local draft for review and merging.
+- Late reads cannot retire newer turns or overwrite a newer quota block. Work that becomes due during a check retains a wake opportunity.
+- The installer recognizes a relocated local Codex home and checks both dispatch files for stale cached copies.
+
+**178 Python tests** passed along with native tool fixtures and real helper processes under Windows PowerShell 5.1 and PowerShell 7. See the [release notes](docs/RELEASE-1.0.md) and [verification record](docs/VERIFICATION.md).
+
+### December 9, 2026 update
 
 - Fix missed work events arriving during a quota query, preserving actual activity and stop timestamps. Late query results do not reactivate stopped turns.
 - Check before tools start, distinguish stale activity, and prevent duplicate delivery across quota windows and account migration copies.
 - Retain unavailable candidates with specific errors and suspend repeated wakes; distinguish detector readiness, held candidates and missing schedules.
 - Follow the signed-in account, keep 5%–10% threshold shortcuts with a 10% default, preserve the professional prompt and support earlier pinned UI resources.
-
-Validation: **154 Python tests**, native-call fixtures, and real helper execution under Windows PowerShell 5.1 and PowerShell 7. See the [release notes](docs/RELEASE-1.0.md) and [verification record](docs/VERIFICATION.md).
 
 **Unresolved:** some clients show “No hooks found” in Settings even when the local API can read this plugin's hooks. No working fix has been confirmed. API discovery does not establish visible UI or running detection. A complete unattended overnight recovery cycle also remains unverified.
 
@@ -131,6 +144,9 @@ This is a third-party local plugin. Screenshots use sample data; redact personal
 
 ```powershell
 python -m unittest discover -s tests -v
+node tests/test_native_dispatch.cjs
+node tests/test_native_dispatch_windows.cjs python powershell.exe pwsh.exe
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/test_install_windows.ps1
 python scripts/build_release.py
 ```
 

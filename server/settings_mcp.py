@@ -38,7 +38,7 @@ PROPERTIES = {
     'delayMinutes': {'type': 'number', 'title': '额度刷新后等待（分钟）', 'minimum': 1, 'maximum': 60,
                      'description': '默认 2 分钟。例如 19:13 刷新，目标约 19:15。'},
     'message': {'type': 'string', 'title': '自动发送内容', 'minLength': 1, 'maxLength': 12000,
-                'description': '按保存的原文发送到对应的原任务对话，默认“继续任务”。'},
+                'description': '按保存的原文续接未完成的工作，保留换行并跳过已完成内容。'},
     'checkSeconds': {'type': 'integer', 'title': '检测最短间隔（秒）', 'minimum': 30, 'maximum': 3600,
                     'description': '插件服务连接期间定期查询，与任务事件共用节流；断开后停止。'},
     'monitoringEnabled': {'type': 'boolean', 'title': '开启自动续接',
@@ -119,7 +119,8 @@ def tools():
         {'name': 'tasks.select', 'title': '保存全局续接目标',
          'description': '仅保存用户明确勾选的本地对话和范围。低额度时记录目标；不启用监控、不发送消息、不伪造排程成功。',
          'inputSchema': {'type': 'object', 'properties': {'mode': {'type': 'string', 'enum': ['automatic', 'selected']},
-             'threadIds': {'type': 'array', 'items': {'type': 'string'}, 'maxItems': 200, 'uniqueItems': True}},
+             'threadIds': {'type': 'array', 'items': {'type': 'string'}, 'maxItems': 200, 'uniqueItems': True},
+             'expectedRevision': {'type': 'string', 'pattern': '^[0-9a-f]{64}$'}},
              'required': ['mode', 'threadIds'], 'additionalProperties': False},
          'annotations': {'readOnlyHint': False, 'idempotentHint': True, 'destructiveHint': False, 'openWorldHint': False},
          '_meta': {'ui': {'visibility': ['app', 'model']}}},
@@ -197,8 +198,11 @@ def dispatch_raw(method, params, path):
                 if 'cursor' in args and not isinstance(args['cursor'], str):
                     raise ValueError('分页参数无效')
                 result = local_catalog.list_threads(path, args.get('cursor'))
-            elif name == 'tasks.select' and set(args) == {'mode', 'threadIds'}:
-                result = local_catalog.update_selection(path, args['mode'], args['threadIds'])
+            elif name == 'tasks.select' and set(args) in ({'mode', 'threadIds'}, {'mode', 'threadIds', 'expectedRevision'}):
+                if 'expectedRevision' in args and not isinstance(args['expectedRevision'], str):
+                    raise ValueError('续接范围已在其他窗口更改，请刷新后核对并重新保存。')
+                result = local_catalog.update_selection(path, args['mode'], args['threadIds'],
+                                                        expected_revision=args.get('expectedRevision'))
             else:
                 raise ValueError('不支持的工具或参数')
             _, saved_state = preferences.effective(path)

@@ -87,6 +87,17 @@ def read_usage(codex=None):
         thread.join(timeout=1)
 
 
+def observed_threads(s, now, sid, stopped):
+    threads = core.runtime_threads(s, now)
+    current = s['runtime'].get(sid, {})
+    if (stopped and current.get('turnId') == stopped['turnId']
+            and not current.get('active') and current.get('seenAt') == stopped['seenAt']):
+        # Stop proves preceding work, never that the turn is still running.
+        for thread in core.runtime_threads({**s, 'runtime': {sid: stopped}}, now):
+            threads.append({**thread, 'stopping': True})
+    return threads
+
+
 def handle(path, payload, usage_provider=read_usage, now=None):
     import account_follow
     fixed_now = now
@@ -119,13 +130,14 @@ def handle(path, payload, usage_provider=read_usage, now=None):
             s['runtime'][sid] = {'active': True, 'seenAt': now, 'startedAt': now,
                                  'turnId': turn_id, 'purpose': 'plugin_setup' if setup else 'task'}
             for item in s['queue'].values():
-                if item['threadId'] == sid and item['status'] == 'pending' and item.get('turnId') != turn_id:
+                if item.get('status') == 'pending' and item.get('threadId') == sid and item.get('turnId') != turn_id:
                     item.update(status='excluded', exclusionReason='superseded_turn')
         elif event_name in {'PreToolUse', 'PostToolUse'}:
             # Async callbacks cannot resurrect a stopped or superseded turn.
             if not turn_id or previous.get('turnId') != turn_id or not previous.get('active'):
                 return None
             previous['seenAt'] = now
+            previous.pop('awaitingAccountActivity', None)
         elif event_name in {'Stop', 'Interrupt', 'SessionEnd'}:
             if event_name != 'SessionEnd' and (not turn_id or previous.get('turnId') != turn_id):
                 return None
@@ -137,7 +149,7 @@ def handle(path, payload, usage_provider=read_usage, now=None):
             s['runtime'][sid] = {**previous, 'active': False, 'seenAt': now}
             if event_name == 'Interrupt':
                 for item in s['queue'].values():
-                    if item['threadId'] == sid and item['status'] == 'pending':
+                    if item.get('status') == 'pending' and item.get('threadId') == sid:
                         item['status'] = 'user_paused'
         elif event_name != 'SessionStart':
             return None
@@ -145,6 +157,7 @@ def handle(path, payload, usage_provider=read_usage, now=None):
             for item in s['queue'].values():
                 if (item.get('status') == 'pending' and item.get('threadId') == sid
                         and item.get('turnId') == turn_id and item.pop('recoveryHold', None)):
+                    item['recoveryHoldReleasedAt'] = now
                     core.event(s, now, 'recovery_hold_released', threadId=sid)
         if not s['enabled'] and not (s['settings'].get('followCurrentAccount')
                 and core.monitoring_requested(s) and s.get('authorization')):
@@ -196,20 +209,21 @@ def handle(path, payload, usage_provider=read_usage, now=None):
                 core.event(s, now, 'account_changed')
                 core.atomic_write(path, s)
                 return {'systemMessage': '任务续接已暂停：登录账号改变，请重新检查配置。'}
+            # A twice-confirmed switch can have been detected by this exact
+            # event. Other activity from the old login still needs new proof.
+            current = s['runtime'].get(sid, {})
+            if (event_name in {'UserPromptSubmit', 'PreToolUse', 'PostToolUse'}
+                    and current.get('turnId') == turn_id and current.get('seenAt') == event_at):
+                current.pop('awaitingAccountActivity', None)
             s['lastProbeError'] = None
+            s['lastProbeSuccessAt'] = now
+            s['lastProbeSource'] = 'task_event'
             s['lastQuota'] = {**q, 'observedAt': now}
             s['lastLiveUsage'] = usage
             if q['remaining'] < s['settings']['threshold']:
                 # Capture event-observed activity, NOT invented cross-process status.
-                threads = core.runtime_threads(s, now)
-                if (stopping_activity and s['runtime'].get(sid, {}).get('turnId') == turn_id
-                        and not s['runtime'][sid].get('active') and s['runtime'][sid].get('seenAt') == event_at):
-                    snapshot = {**s, 'runtime': {sid: stopping_activity}}
-                    threads += core.runtime_threads(snapshot, now)
+                threads = observed_threads(s, now, sid, stopping_activity)
                 core.observe(s, {'observedAt': now, 'usage': usage, 'threads': threads}, now)
-                s['lastProbeError'] = None
-                s['lastProbeSuccessAt'] = now
-                s['lastProbeSource'] = 'task_event'
             core.atomic_write(path, s)
     with core.locked(path):
         now = time.time() if fixed_now is None else fixed_now
@@ -220,17 +234,17 @@ def handle(path, payload, usage_provider=read_usage, now=None):
         pending = [i for i in s['queue'].values() if i['status'] == 'pending']
         q = s.get('lastQuota', {})
         # Fresh low-quota cache can capture a task starting within the throttle interval.
-        if ((event_name in {'UserPromptSubmit', 'PreToolUse', 'PostToolUse'} or stopping_activity)
-                and 0 <= now-q.get('observedAt', 0) <= min(90, s['settings']['checkSeconds'])
+        observed_at = q.get('observedAt', 0)
+        if (not probe_token and not s.get('lastProbeError')
+                and (event_name in {'UserPromptSubmit', 'PreToolUse', 'PostToolUse'} or stopping_activity)
+                and s.get('lastProbeSuccessAt', observed_at) == observed_at
+                and 0 <= now-observed_at <= min(90, s['settings']['checkSeconds'])
                 and q.get('remaining', 100) < s['settings']['threshold']):
             # Reuse the last *live* quota only with the same strict activity gate.
             fresh = s.get('lastLiveUsage')
             if fresh:
-                threads = core.runtime_threads(s, now)
-                if (stopping_activity and s['runtime'].get(sid, {}).get('turnId') == turn_id
-                        and not s['runtime'][sid].get('active') and s['runtime'][sid].get('seenAt') == event_at):
-                    threads += core.runtime_threads({**s, 'runtime': {sid: stopping_activity}}, now)
-                core.observe(s, {'observedAt': now, 'usage': fresh,
+                threads = observed_threads(s, now, sid, stopping_activity)
+                core.observe(s, {'observedAt': observed_at, 'usage': fresh,
                                  'threads': threads}, now)
                 pending = [i for i in s['queue'].values() if i['status'] == 'pending']
         if not pending:

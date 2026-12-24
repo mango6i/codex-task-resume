@@ -16,7 +16,7 @@ const source = path.resolve(__dirname, '../skills/quota-resume/scripts');
 const code = fs.readFileSync(path.join(source, 'native_dispatch.js'), 'utf8');
 const run = new Function('tools', 'config', 'return (async()=>{' + code + '})()');
 const envelope = value => ({content: [{type: 'text', text: JSON.stringify(value)}]});
-const exact = '继续任务\n保留 ‘弯引号’、"双引号"、\'apostrophe\' 与 🚀。';
+const shortPrompt = '继续任务\n保留 ‘弯引号’、"双引号"、\'apostrophe\' 与 🚀。';
 
 function execute(shell, cmd) {
   assert.equal(/[^\x00-\x7f]/.test(cmd), false, 'Shell syntax must contain ASCII only');
@@ -40,6 +40,7 @@ function removeFixture(root) {
 }
 
 async function scenario(shell, mode) {
+  const exact = mode === 'long_prompt' ? '继续\r\n🚀'.repeat(2000) : shortPrompt;
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'quota-native-fixture-'));
   try {
     const scripts = path.join(root, "插件’s 'scripts'");
@@ -55,6 +56,7 @@ async function scenario(shell, mode) {
           turnStartedAt: reset - 300, capturePolicy: 2, status: 'pending', windowKey: 'codex:' + reset,
           resetAt: reset, dueAt: reset + 60, capturedAt: reset - 30, expiresAt: now + 7200}}};
     fs.writeFileSync(saved, JSON.stringify(state), 'utf8');
+    let liveConfig;
     if (mode === 'success') {
       const getPrompt = 'import sys,json;sys.path.insert(0,sys.argv[1]);import recovery_schedule as r;print(json.dumps(r.fast_prompt(sys.argv[2])))';
       const raw = spawnSync(python, ['-X', 'utf8', '-c', getPrompt, scripts, saved], {encoding: 'utf8', windowsHide: true});
@@ -64,6 +66,8 @@ async function scenario(shell, mode) {
       const boot = execute(shell, bootstrap);
       assert.equal(boot.exit_code, 0, boot.output);
       const actualState = JSON.parse(boot.output).config.state;
+      liveConfig = JSON.parse(boot.output).config;
+      assert.equal(liveConfig.plan.targets[0].threadId, 'fixture-work');
       assert.equal(path.basename(actualState), path.basename(saved), 'Unicode filename must survive bootstrap');
       assert.equal(fs.statSync(actualState).ino, fs.statSync(saved).ino,
         'Expanded and short Windows paths must identify the same state file');
@@ -74,6 +78,7 @@ async function scenario(shell, mode) {
         secondary: {usedPercent: 20, windowDurationMins: 10080, resetsAt: now + 604800}}}});
     const tools = {
       exec_command: async ({cmd}) => {
+        if (liveConfig) assert.ok(!cmd.includes(' plan --payload-base64 '), 'Bootstrap already loaded the queue');
         if (cmd.includes(' read-quota --payload-base64 ')) {
           // Quota endpoints are fixtures too; never start an independent server in tests.
           if (mode !== 'quota_fallback') return {exit_code: 2, output: 'Fixture quota endpoint unavailable'};
@@ -112,9 +117,9 @@ async function scenario(shell, mode) {
       },
       mcp__codex_app__automation_update: async () => { throw Error('A fixture must never touch a real timer'); }
     };
-    const report = await run(tools, {python, script: path.join(scripts, 'recovery_fast.py'), state: saved});
+    const report = await run(tools, liveConfig || {python, script: path.join(scripts, 'recovery_fast.py'), state: saved});
     const final = JSON.parse(fs.readFileSync(saved, 'utf8')).queue.captured;
-    const success = ['success', 'quota_retry', 'quota_fallback'].includes(mode);
+    const success = ['success', 'quota_retry', 'quota_fallback','long_prompt'].includes(mode);
     const noSend = ['completed', 'quota_unavailable', 'missing'].includes(mode);
     assert.equal(sends, noSend ? 0 : 1, JSON.stringify(report));
     assert.equal(final.status, success ? 'sent' : ['quota_unavailable','missing'].includes(mode) ? 'pending' : mode);
@@ -139,7 +144,7 @@ async function scenario(shell, mode) {
 
 (async () => {
   for (const shell of shells) {
-    for (const mode of ['success', 'completed', 'uncertain', 'quota_retry', 'quota_unavailable', 'quota_fallback','missing']) await scenario(shell, mode);
+    for (const mode of ['success', 'completed', 'uncertain', 'quota_retry', 'quota_unavailable', 'quota_fallback','missing','long_prompt']) await scenario(shell, mode);
     console.log(path.basename(shell) + ': real Unicode-path bootstrap, native quota error, exact prompt, completed skip and no uncertain retry passed.');
   }
 })().catch(error => { console.error(error); process.exitCode = 1; });

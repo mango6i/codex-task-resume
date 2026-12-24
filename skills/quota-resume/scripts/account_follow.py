@@ -29,6 +29,10 @@ def migrate(path, s, usage, now, *, automatic=False, probe_token=None):
     runtime = copy.deepcopy(s['runtime'])
     for activity in runtime.values():
         activity['accountId'] = q['accountId']
+        if activity.get('active'):
+            # A recent event from the previous login cannot prove that the
+            # task is still running, or create a capture for this login.
+            activity['awaitingAccountActivity'] = True
     # Automatic following keeps the one owned timer for native revalidation.
     # A missing current-account timer still uses the explicit native-not-found
     # repair, rather than spawning a second monitor from this worker.
@@ -37,29 +41,39 @@ def migrate(path, s, usage, now, *, automatic=False, probe_token=None):
             'accountId': old_account, 'controllerId': s['controllerId'], 'retiredAt': now})
     transferred = {}
     scope = s.get('selection', {})
+    origins, unavailable, delivered = core.account_history(s['queue'])
     for item in list(s['queue'].values()):
         if item.get('status') != 'pending':
             continue
+        turn = (item['threadId'], item.get('turnId'))
         transferable = (item.get('capturePolicy') == 2 and item.get('turnId')
             and item.get('hostId') == 'local' and item.get('expiresAt', 0) >= now
             and item['threadId'] != s['controllerId'] and item['threadId'] not in s['excluded']
             and (scope.get('mode') != 'selected' or item['threadId'] in scope.get('threads', {}))
-            and not any(other.get('status') in {'sent', 'reserved', 'uncertain'}
-                and other.get('threadId') == item['threadId'] and other.get('turnId') == item['turnId']
-                for other in s['queue'].values()))
+            and turn not in delivered)
         if transferable:
             carried = copy.deepcopy(item)
-            # A newly confirmed login is a meaningful change in accessibility,
-            # so allow one native recheck; retain the previous account's hold.
             carried.pop('recoveryHold', None)
+            carried.pop('recoveryHoldReleasedAt', None)
             if automatic:
-                # Keep the original failure window. A confirmed account switch
-                # can make an already captured quota failure eligible sooner;
-                # native exact-turn failure/completion checks remain mandatory.
-                carried.update(accountSwitchReadyAt=now, recoveryAccountSwitch=True)
+                # A switch cannot make a previously inaccessible target readable
+                # on a login that already failed to find this exact turn.
+                hold = unavailable.get((*turn, q['accountId']))
+                if hold:
+                    carried['recoveryHold'] = hold.copy()
+                if 'captureAccountId' not in carried:
+                    identity = (*turn, item.get('windowKey'), item.get('capturedAt'))
+                    carried['captureAccountId'] = (origins.get(identity)
+                        if item.get('recoveryAccountSwitch') else old_account)
+                if carried['captureAccountId'] and carried['captureAccountId'] != q['accountId']:
+                    carried.update(accountSwitchReadyAt=now, recoveryAccountSwitch=True, dueAt=now)
+                else:
+                    carried.pop('accountSwitchReadyAt', None)
+                    carried.pop('recoveryAccountSwitch', None)
+                    carried['dueAt'] = item['resetAt'] + s['settings']['delaySeconds']
             else:
                 due = q['reset']+s['settings']['delaySeconds']
-                carried.update(resetAt=q['reset'], dueAt=due, windowKey=q['key'],
+                carried.update(captureAccountId=q['accountId'], resetAt=q['reset'], dueAt=due, windowKey=q['key'],
                     expiresAt=due+s['settings']['expiryHours']*3600)
                 carried.pop('accountSwitchReadyAt', None)
                 carried.pop('recoveryAccountSwitch', None)

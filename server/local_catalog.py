@@ -1,5 +1,7 @@
 """Read-only local inventory and explicit target selection. Never starts a turn."""
+import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import queue
@@ -89,6 +91,23 @@ def selection(state):
     return state.get('selection', {'mode': 'automatic', 'threads': {}}) if state else {'mode': 'automatic', 'threads': {}}
 
 
+def selection_revision(scope):
+    # Tracking only the saved scope keeps quota and task events from invalidating drafts.
+    content = json.dumps([scope['mode'], sorted(scope['threads'])], separators=(',', ':'))
+    return hashlib.sha256(content.encode('utf-8')).hexdigest()
+
+
+def activity_status(activity, now):
+    age = now-activity.get('seenAt', 0)
+    if not activity or not 0 <= age < 86400:
+        return 'unverified'
+    if not activity.get('active'):
+        return 'observed_stopped'
+    if activity.get('awaitingAccountActivity'):
+        return 'stale_active'
+    return 'observed_active' if age <= 90 else 'stale_active'
+
+
 def normalize(thread, state):
     identifier = thread.get('id')
     source = thread.get('source')
@@ -98,14 +117,13 @@ def normalize(thread, state):
     local_path = isinstance(cwd, str) and Path(cwd).is_absolute() and not cwd.startswith(('\\\\', '//'))
     allowed = bool(isinstance(identifier, str) and root_source and local_path and not thread.get('ephemeral')
                    and not thread.get('archived', False) and not thread.get('parentThreadId')
+                   and not thread.get('isSubagent') and not thread.get('attachedThreadParentId')
                    and (not state or identifier != state.get('controllerId'))
                    and (not state or identifier not in state.get('excluded', [])))
     activity = (state or {}).get('runtime', {}).get(identifier, {})
-    recent = 0 <= time.time()-activity.get('seenAt', 0) < 86400
     return {'id': identifier, 'title': thread.get('name') or thread.get('threadName') or '未命名对话',
             'project': cwd or '', 'updatedAt': thread.get('updatedAt'), 'selectable': allowed,
-            'activity': ('observed_active' if time.time()-activity.get('seenAt', 0) <= 90 else 'stale_active')
-                        if recent and activity.get('active') else 'observed_stopped' if recent else 'unverified',
+            'activity': activity_status(activity, time.time()),
             'lastEventAt': activity.get('seenAt') if activity else None,
             'reason': '' if allowed else '不支持的来源、非本地任务、控制对话或已排除任务'}
 
@@ -114,18 +132,58 @@ def saved_state(path):
     return core.load(path) if path.exists() else None
 
 
+def candidate_status(state, item, now):
+    identifier = item['threadId']
+    activity = state.get('runtime', {}).get(identifier, {})
+    if activity.get('turnId') != item['turnId']:
+        activity = {}
+    label = selection(state)['threads'].get(identifier, {}).get('title') or item.get('title')
+    hold = item.get('recoveryHold')
+    # No raw tool errors, user prompts, account IDs or reservation tokens in the view.
+    return {'threadId': identifier, 'title': label if label and label != identifier else None,
+            'dueAt': core.recovery_schedule.due_at(state, item),
+            'held': bool(hold), 'reason': core.recovery_schedule.hold_reason(hold) if hold else None,
+            'lastEventAt': activity.get('seenAt'), 'activity': activity_status(activity, now)}
+
+
+def last_delivery(state):
+    """Summarize confirmed deliveries, without exposing prompts, tokens or account IDs."""
+    def timestamp(value):
+        return type(value) in (float, int) and math.isfinite(value) and value > 0
+
+    sent = [i for i in (state or {}).get('queue', {}).values()
+            if i.get('status') == 'sent' and timestamp(i.get('committedAt')) and timestamp(i.get('dueAt'))]
+    if not sent:
+        return None
+    item = max(sent, key=lambda i: i['committedAt'])
+    due, confirmed = item['dueAt'], item['committedAt']
+    wake, started = item.get('recoveryWakeAt'), item.get('recoveryStartedAt')
+    result = {'confirmedAt': confirmed, 'dueAt': due}
+    if timestamp(started) and due <= started <= confirmed:
+        result['startedAt'] = started
+        if timestamp(wake) and due <= wake <= started:
+            result['wokeAt'] = wake
+    return result
+
+
 def monitor_state(state, quota):
-    items = core.recovery_schedule.pending(state or {}, time.time(), include_held=True)
+    now = time.time()
+    items = core.recovery_schedule.pending(state or {}, now, include_held=True)
+    candidates = [candidate_status(state, item, now) for item in items]
+    candidates.sort(key=lambda entry: (entry['held'], entry['dueAt'], entry['threadId']))
     pending = len(items)
     held = sum(bool(item.get('recoveryHold')) for item in items)
     enabled = bool(state and state['enabled'])
-    scheduled = bool(state and state.get('automationId') and state.get('scheduledFor'))
+    scheduled = False
+    wake_at = None
     schedule_error = (state or {}).get('scheduleError')
-    if scheduled:
+    if enabled and pending > held and state.get('automationId') and state.get('scheduledFor'):
         try:
-            core.recovery_schedule.verify(state, state['automationId'], state['scheduledFor'], time.time())
+            timing = core.recovery_schedule.verify(state, state['automationId'], state['scheduledFor'], now)
+            wake_at = timing['wakeAt']
+            scheduled = True
+            schedule_error = None
         except ValueError as error:
-            scheduled = False
             schedule_error = str(error)
     threshold = (state or {}).get('settings', {}).get('threshold', 10)
     health = hook_health.cached()
@@ -149,12 +207,12 @@ def monitor_state(state, quota):
         phase = 'low_quota'
     return {'initialized': bool(state), 'enabled': enabled, 'threshold': threshold,
             'pendingCount': pending, 'heldCount': held, 'scheduled': scheduled, 'phase': phase,
-            'scheduledFor': (state or {}).get('scheduleWakeAt') if scheduled else None,
-            'scheduleError': schedule_error,
+            'candidates': candidates, 'readyCount': pending-held, 'scheduledFor': wake_at,
+            'scheduleError': schedule_error, 'lastDelivery': last_delivery(state),
             'selectedCount': len(selection(state)['threads']),
             'lastCheckedAt': (state or {}).get('lastQuota', {}).get('observedAt'),
             'lastEventAt': max([v.get('seenAt', 0) for v in (state or {}).get('runtime', {}).values()] or [0]) or None,
-            'serviceConnected': time.time()-(state or {}).get('serviceHeartbeatAt', 0) < 20,
+            'serviceConnected': 0 <= now-(state or {}).get('serviceHeartbeatAt', 0) < 20,
             'lastProbeError': (state or {}).get('lastProbeError'),
             'hookTrust': health['status'], 'hookReviewCount': health['reviewCount'], 'modelFreeRead': True}
 
@@ -191,7 +249,7 @@ def read_quota(path, reader_factory=Reader):
     if reader_factory is Reader:
         hook_health.refresh(Reader)
     if state and quota['accountId'] != state['accountId']:
-        raise ValueError('登录账号已改变，请点击续接设置顶部的“绑定当前账号”。')
+        raise ValueError('登录账号已改变，请点击续接设置顶部的“识别当前账号”。')
     return {'quota': {'remaining': quota['remaining'], 'resetAt': quota['reset'], 'readAt': time.time()}, 'stale': False,
             'monitor': monitor_state(state, quota)}
 
@@ -205,7 +263,7 @@ def list_threads(path, cursor=None, reader_factory=Reader):
         state = saved_state(path)
         quota = core.quota(usage, (state or {}).get('settings', {}).get('limitId', 'codex'))
         if state and quota['accountId'] != state['accountId']:
-            raise ValueError('登录账号已改变，请点击续接设置顶部的“绑定当前账号”。')
+            raise ValueError('登录账号已改变，请点击续接设置顶部的“识别当前账号”。')
         params = {'limit': 100, 'sortKey': 'updated_at', 'archived': False, 'useStateDbOnly': True,
                   'sourceKinds': ['cli', 'vscode', 'exec', 'appServer']}
         if cursor is not None:
@@ -216,12 +274,12 @@ def list_threads(path, cursor=None, reader_factory=Reader):
         hook_health.refresh(Reader)
     return {'threads': [normalize(thread, state) for thread in result['data']],
             'nextCursor': result.get('nextCursor'), 'selection': {'mode': chosen['mode'],
-                'threadIds': list(chosen['threads'])},
+                'threadIds': list(chosen['threads']), 'revision': selection_revision(chosen)},
             'quota': {'remaining': quota['remaining'], 'resetAt': quota['reset']},
             'monitor': monitor_state(state, quota)}
 
 
-def update_selection(path, mode, identifiers, reader_factory=Reader, now=None):
+def update_selection(path, mode, identifiers, reader_factory=Reader, now=None, *, expected_revision=None):
     if mode not in {'automatic', 'selected'} or not isinstance(identifiers, list) or len(identifiers) > 200:
         raise ValueError('选择格式不正确，最多选择 200 个本地对话。')
     if any(not isinstance(i, str) or not i for i in identifiers) or len(set(identifiers)) != len(identifiers):
@@ -229,6 +287,10 @@ def update_selection(path, mode, identifiers, reader_factory=Reader, now=None):
     before = saved_state(path)
     if not before or not before.get('accountId') or not before.get('controllerId'):
         raise ValueError('全局控制尚未初始化。只需初始化一个控制对话，不需要逐个对话设置。')
+    revision = selection_revision(selection(before))
+    conflict = '续接范围已在其他窗口更改，请刷新后核对并重新保存。'
+    if expected_revision is not None and expected_revision != revision:
+        raise ValueError(conflict)
     with reader_factory() as reader:
         usage = reader.call('account/rateLimits/read', {})
         import account_follow
@@ -282,6 +344,8 @@ def update_selection(path, mode, identifiers, reader_factory=Reader, now=None):
         if state['accountId'] != before['accountId'] or state['controllerId'] != before['controllerId']:
             raise ValueError('监控归属已改变，未保存选择。')
         old = selection(state)
+        if selection_revision(old) != revision:
+            raise ValueError(conflict)
         state['selection'] = {'mode': mode, 'threads': targets, 'savedAt': now}
         for item in state['queue'].values():
             if item['status'] == 'pending' and (mode == 'selected' and item['threadId'] not in targets
@@ -295,7 +359,7 @@ def update_selection(path, mode, identifiers, reader_factory=Reader, now=None):
     quota = core.quota(usage, state['settings']['limitId'])
     status = monitor_state(state, quota)
     return {'mode': mode, 'threadIds': list(targets), 'unavailableThreadIds': sorted(unavailable),
-            'pendingCount': sum(i['status'] == 'pending' for i in state['queue'].values()),
+            'pendingCount': status['pendingCount'], 'revision': selection_revision(state['selection']),
             'scheduled': status['scheduled'], 'sent': False,
             'quota': {'remaining': quota['remaining'], 'resetAt': quota['reset']},
             'monitor': status}

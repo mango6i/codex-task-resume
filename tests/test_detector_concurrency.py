@@ -120,3 +120,80 @@ class DetectorConcurrency(unittest.TestCase):
         with patch.object(monitor.time, 'time', side_effect=lambda: self.clock):
             monitor.tick(self.path, query)
         self.assertEqual(core.load(self.path)['queue'], {})
+
+    def test_cached_events_do_not_extend_live_quota_age(self):
+        saved = state()
+        saved['settings']['checkSeconds'] = 3600
+        core.atomic_write(self.path, saved)
+        calls = []
+        def read():
+            calls.append(1)
+            return observation(reset=8000)['usage']
+        for now in (4000, 4080, 4160, 4240):
+            hook.handle(self.path, {'hook_event_name': 'UserPromptSubmit',
+                'session_id': str(now), 'turn_id': str(now)}, read, now)
+        current = core.load(self.path)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(current['lastQuota']['observedAt'], 4000)
+        self.assertEqual([i['turnId'] for i in current['queue'].values()], ['4000', '4080'])
+
+    def test_failed_probe_cannot_reuse_earlier_low_quota_for_new_work(self):
+        core.atomic_write(self.path, state())
+        def failed():
+            raise OSError('offline')
+        event = {'hook_event_name': 'UserPromptSubmit', 'session_id': 'new', 'turn_id': 'new-turn'}
+        monitor.tick(self.path, lambda: observation()['usage'], 1000)
+        monitor.tick(self.path, failed, 1060)
+        hook.handle(self.path, event, lambda: self.fail('Within throttle'), 1060)
+        current = core.load(self.path)
+        self.assertTrue(current['lastProbeError'])
+        self.assertEqual(current['queue'], {})
+
+    def test_pre_reset_activity_cannot_retire_work_at_first_post_reset_tick(self):
+        saved = state()
+        saved['settings']['delaySeconds'] = 60
+        core.observe(saved, observation(), 1000)
+        saved['runtime']['task'] = {'active': True, 'purpose': 'task',
+            'turnId': 'work-turn', 'startedAt': 900, 'seenAt': 1095}
+        core.atomic_write(self.path, saved)
+        monitor.tick(self.path, lambda: observation(now=1160, reset=5000, used=0)['usage'], 1160)
+        current = core.load(self.path)
+        self.assertEqual(next(iter(current['queue'].values()))['status'], 'pending')
+        current['runtime']['task']['seenAt'] = 1161
+        fresh = observation(1161, 0, 5000)
+        fresh['threads'] = core.runtime_threads(current, 1161)
+        core.observe(current, fresh, 1161)
+        self.assertEqual(next(iter(current['queue'].values()))['exclusionReason'],
+                         'already_running_after_recovery')
+
+    def test_non_window_block_does_not_authorize_later_reset(self):
+        usage = observation(used=2)['usage']
+        usage['ordinaryUsageAllowed'] = False
+        self.assertEqual(core.quota(usage, 'codex')['blockingReset'], 0)
+        usage['rateLimitsByLimitId']['codex']['secondary']['usedPercent'] = 100
+        self.assertEqual(core.quota(usage, 'codex')['blockingReset'], 9000)
+
+    def test_stop_snapshot_is_not_proof_of_running_after_recovery(self):
+        saved = core.load(self.path)
+        core.observe(saved, observation(), 1000)
+        core.atomic_write(self.path, saved)
+        hook.handle(self.path, {'hook_event_name': 'Stop', 'session_id': 'task',
+            'turn_id': 'work-turn'}, lambda: observation(1220, 99, 3000)['usage'], 1220)
+        current = core.load(self.path)
+        self.assertFalse(current['runtime']['task']['active'])
+        self.assertEqual(next(iter(current['queue'].values()))['status'], 'pending')
+
+    def test_throttled_workers_coalesce_heartbeat_writes_without_delaying_probes(self):
+        calls = []
+        def read():
+            calls.append(1)
+            return observation(used=2)['usage']
+        with patch.object(core, 'atomic_write', wraps=core.atomic_write) as write:
+            monitor.tick(self.path, read, 1000)
+            write.reset_mock()
+            for now in (1001, 1005, 1009, 1010, 1011, 1015, 1020):
+                monitor.tick(self.path, read, now)
+                self.assertLess(now - core.load(self.path)['serviceHeartbeatAt'], 20)
+            self.assertEqual(write.call_count, 2)
+            monitor.tick(self.path, read, 1060)
+        self.assertEqual(len(calls), 2)

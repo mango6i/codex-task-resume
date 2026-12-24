@@ -20,12 +20,15 @@ def tick(path, usage_provider=hook.read_usage, now=None):
         if not state['enabled'] and not (state['settings'].get('followCurrentAccount')
                 and core.monitoring_requested(state) and state.get('authorization')):
             return
-        state['serviceHeartbeatAt'] = now
-        state['servicePid'] = os.getpid()
         if now-state.get('lastProbeAt', 0) < state['settings']['checkSeconds'] or now < state.get('probeLeaseUntil', 0):
-            core.atomic_write(path, state)
+            # All connected MCP hosts share one 20-second health indicator.
+            # Throttled workers need not fsync the full ledger every five seconds.
+            if not 0 <= now-state.get('serviceHeartbeatAt', 0) < 10:
+                state.update(serviceHeartbeatAt=now, servicePid=os.getpid())
+                core.atomic_write(path, state)
             return
-        state.update(probeToken=token, probeLeaseUntil=now+25, lastProbeAt=now)
+        state.update(serviceHeartbeatAt=now, servicePid=os.getpid(),
+                     probeToken=token, probeLeaseUntil=now+25, lastProbeAt=now)
         core.atomic_write(path, state)
     try:
         usage = usage_provider()

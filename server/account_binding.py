@@ -10,7 +10,7 @@ import state as core
 
 def rebind(path, confirmed, usage_provider=hook.read_usage, now=None):
     if confirmed is not True:
-        raise ValueError('请点击“绑定当前账号”按钮确认关联。')
+        raise ValueError('请点击“识别当前账号”按钮确认关联。')
     before = core.load(path) if path.exists() else None
     if not before:
         raise ValueError('请先初始化一次控制对话，再使用账号绑定按钮。')

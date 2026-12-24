@@ -76,6 +76,14 @@ class AccountFollow(unittest.TestCase):
                 obs = fast.native_observation(saved, p, 1107)
                 self.assertFalse(core.reserve(saved, obs, 'task', p['windowKey'], 1107)['accepted'])
 
+    def test_switched_account_needs_available_credit_not_the_capture_threshold(self):
+        saved = self.follow()
+        saved['settings']['threshold'] = 10
+        p = self.payload()
+        for used, allowed, expected in [(100, True, False), (92, False, False), (92, True, True)]:
+            p['usage'] = dict(self.usage('b', used=used), ordinaryUsageAllowed=allowed)
+            self.assertEqual(fast.reserve_target(copy.deepcopy(saved), p, 1107)['accepted'], expected)
+
     def test_same_account_checks_never_move_original_nighttime_due(self):
         original = self.path.read_bytes()
         usage = self.usage('a')
@@ -149,6 +157,102 @@ class AccountFollow(unittest.TestCase):
         self.assertEqual(saved['lastQuota']['accountId'], 'a')
         self.assertEqual(saved['queue']['uncertain']['token'], 'never-replay')
         self.assertEqual(sum(i.get('status') == 'pending' for i in saved['queue'].values()), 1)
+
+    def test_return_to_origin_requires_original_reset_and_current_delay_after_multiple_hops(self):
+        self.follow('b', 1002)
+        self.follow('c', 1003)
+        saved = self.follow('a', 1004)
+        saved['settings']['delaySeconds'] = 180
+        item, = recovery_schedule.pending(saved, 1004)
+        self.assertEqual(item['captureAccountId'], 'a')
+        self.assertEqual(recovery_schedule.due_at(saved, item), 1280)
+        for now, reset, allowed in [(1005, 1100, False), (1279, 3000, False),
+                                    (1280, 1100, False), (1280, 3000, True)]:
+            obs = observation(now, 0, reset, 'idle', 'quota_interrupted', turnCompletedAt=1001)
+            self.assertEqual(core.reserve(saved, obs, 'task', item['windowKey'], now)['accepted'], allowed)
+
+    def test_legacy_switch_history_restores_origin_and_old_account_hold(self):
+        saved = core.load(self.path)
+        item, = recovery_schedule.pending(saved, 1000)
+        item['recoveryHold'] = {'at': 1001, 'reason': 'Recorded task: No Codex thread found for threadId: task'}
+        core.atomic_write(self.path, saved)
+        self.follow('b', 1002)
+        saved = self.follow('a', 1003)
+        for row in saved['queue'].values():
+            row.pop('captureAccountId', None)
+            if row['status'] == 'pending':
+                row.pop('recoveryHold', None)
+                row.update(accountSwitchReadyAt=1003, recoveryAccountSwitch=True)
+        core.atomic_write(self.path, saved)
+        migrated = core.load(self.path)
+        self.assertFalse(fast.plan(migrated, 1003))
+        carried, = recovery_schedule.pending(migrated, 1003, include_held=True)
+        self.assertEqual(carried['captureAccountId'], 'a')
+        self.assertEqual(carried['dueAt'], 1220)
+        self.assertEqual(carried['recoveryHold'], item['recoveryHold'])
+
+    def test_legacy_switch_without_original_ledger_cannot_bypass_delay(self):
+        saved = self.follow('b', 1002)
+        item, = recovery_schedule.pending(saved, 1002)
+        item.pop('captureAccountId')
+        saved['queue'] = {'remaining': item}
+        core.atomic_write(self.path, saved)
+        self.assertEqual(fast.plan(core.load(self.path), 1002)[0]['dueAt'], 1220)
+        self.assertEqual(fast.plan(self.follow('c', 1003), 1003)[0]['dueAt'], 1220)
+
+    def test_old_clients_clearing_hold_on_every_switch_cannot_restore_failed_login(self):
+        saved = self.follow('b', 1002)
+        item, = recovery_schedule.pending(saved, 1002)
+        item['recoveryHold'] = {'at': 1003, 'reason': 'No Codex thread found'}
+        core.atomic_write(self.path, saved)
+        self.follow('c', 1004)
+        saved = self.follow('b', 1005)
+        item, = recovery_schedule.pending(saved, 1005, include_held=True)
+        item.pop('recoveryHold')
+        core.atomic_write(self.path, saved)
+        self.follow('a', 1006)
+        saved = self.follow('b', 1007)
+        self.assertEqual(fast.plan(saved, 1007), [])
+        self.assertEqual(len(fast.plan(self.follow('d', 1008), 1008)), 1)
+
+    def test_unavailable_target_holds_are_per_login_and_cleared_by_real_activity(self):
+        saved = self.follow('b', 1002)
+        item, = recovery_schedule.pending(saved, 1002)
+        item['recoveryHold'] = {'at': 1003, 'code': 'target_unavailable'}
+        saved['automationId'] = None
+        core.atomic_write(self.path, saved)
+        self.assertEqual(len(fast.plan(self.follow('c', 1004), 1004)), 1)
+        self.assertFalse(fast.plan(self.follow('b', 1005), 1005))
+        hook.handle(self.path, {'hook_event_name': 'UserPromptSubmit', 'session_id': 'task',
+            'turn_id': 'work-turn', 'prompt': 'Resume work'}, lambda: self.fail('Use cache'), 1006)
+        self.assertEqual(len(fast.plan(core.load(self.path), 1006)), 1)
+        self.follow('c', 1007)
+        self.assertEqual(len(fast.plan(self.follow('b', 1008), 1008)), 1)
+
+    def test_previous_login_runtime_cannot_retire_captured_turn_after_switch(self):
+        saved = core.load(self.path)
+        saved['runtime']['task'].update(active=True, purpose='task', startedAt=900)
+        core.atomic_write(self.path, saved)
+        monitor.tick(self.path, lambda: self.usage(), 1012)
+        current = core.load(self.path)
+        self.assertEqual(len(fast.plan(current, 1012)), 1)
+        self.assertFalse(core.runtime_threads(current, 1012))
+        self.assertTrue(core.reserve(current, {**observation(1013, 0, 3000, 'idle',
+            'quota_interrupted', turnCompletedAt=1001), 'usage': self.usage()},
+            'task', fast.plan(current, 1013)[0]['windowKey'], 1013)['accepted'])
+
+    def test_previous_login_runtime_requires_new_event_before_low_quota_capture(self):
+        saved = core.load(self.path)
+        saved.update(automationId=None, queue={})
+        saved['runtime']['task'].update(active=True, purpose='task', startedAt=900)
+        core.atomic_write(self.path, saved)
+        monitor.tick(self.path, lambda: self.usage(used=99), 1012)
+        self.assertFalse(core.load(self.path)['queue'])
+        hook.handle(self.path, {'hook_event_name': 'PreToolUse', 'session_id': 'task',
+            'turn_id': 'work-turn'}, lambda: self.fail('Use cache'), 1013)
+        item, = recovery_schedule.pending(core.load(self.path), 1013)
+        self.assertEqual(item['captureAccountId'], 'b')
+        self.assertEqual(item['capturedAt'], 1013)
 
     def test_default_threshold_is_ten_and_follow_setting_is_explicitly_boolean(self):
         p = self.path.with_name('fresh.json')

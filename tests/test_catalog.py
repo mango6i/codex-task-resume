@@ -5,6 +5,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT/'server'), str(ROOT/'skills/quota-resume/scripts')]
@@ -78,6 +79,56 @@ class Catalog(unittest.TestCase):
         self.assertEqual(core.load(self.path)['queue'], {})
         catalog.update_selection(self.path, 'selected', ['task-a'], FakeReader, now=1002)
         self.assertEqual(core.load(self.path)['queue'], {})
+
+    def test_scope_revision_rejects_a_stale_save_before_read_and_under_lock(self):
+        first = catalog.list_threads(self.path, reader_factory=FakeReader)['selection']['revision']
+        second = catalog.update_selection(self.path, 'selected', ['task-a'], FakeReader, now=1000,
+                                          expected_revision=first)['revision']
+        self.assertNotEqual(first, second)
+        FakeReader.calls.clear()
+        with self.assertRaisesRegex(ValueError, '其他窗口'):
+            catalog.update_selection(self.path, 'automatic', [], FakeReader, expected_revision=first)
+        self.assertFalse(FakeReader.calls)
+        target = self.path
+        class ConcurrentReader(FakeReader):
+            def __exit__(self, *args):
+                catalog.update_selection(target, 'selected', [], FakeReader, now=1001)
+        with self.assertRaisesRegex(ValueError, '其他窗口'):
+            catalog.update_selection(target, 'automatic', ['task-a'], ConcurrentReader, now=1002,
+                                     expected_revision=second)
+        self.assertEqual(core.load(target)['selection']['threads'], {})
+        result = settings_mcp.dispatch_raw('tools/call', {'name':'tasks.select',
+            'arguments':{'mode':'automatic', 'threadIds':[], 'expectedRevision':None}}, target)
+        self.assertTrue(result['isError'])
+
+    def test_monitor_shows_only_candidate_metadata_and_verified_wake(self):
+        s = core.load(self.path)
+        now = time.time()
+        base = dict(status='pending', capturePolicy=2, hostId='local', turnId='work',
+                    resetAt=now+60, expiresAt=now+3600, token='private', reservedMessage='private')
+        s.update(automationId='owned', scheduledFor=now+180,
+                 selection={'mode':'automatic','threads':{'task-a':{'title':'Saved task'}}},
+                 queue={'a':dict(base, threadId='task-a'),
+                        'b':dict(base, threadId='missing', recoveryHold={'reason':'No Codex thread found private'}),
+                        'c':dict(base, threadId='controller')})
+        with patch.object(core.recovery_schedule, 'verify', return_value={'wakeAt':now+190}):
+            result = catalog.monitor_state(s, {'remaining':93})
+        self.assertEqual(result['scheduledFor'], now+190)
+        self.assertEqual([result[k] for k in ('pendingCount','readyCount','heldCount')], [2,1,1])
+        ready, held = result['candidates']
+        self.assertEqual(ready['title'], 'Saved task')
+        self.assertEqual(held['reason'], 'target_unavailable')
+        self.assertNotIn('private', json.dumps(result))
+
+    def test_dashboard_delivery_timing_omits_ambiguous_sends_and_missing_measurements(self):
+        item = dict(status='sent', dueAt=1100, committedAt=1200, reservedMessage='private')
+        state = {'queue':{'confirmed':item,'unknown':dict(item,status='uncertain',committedAt=1300)}}
+        self.assertEqual(catalog.last_delivery(state), {'dueAt':1100, 'confirmedAt':1200})
+        item.update(recoveryWakeAt=1110, recoveryStartedAt=1140)
+        self.assertEqual(catalog.last_delivery(state), {'dueAt':1100, 'confirmedAt':1200,
+                                                        'wokeAt':1110, 'startedAt':1140})
+        item['recoveryWakeAt'] = 1000
+        self.assertNotIn('wokeAt', catalog.last_delivery(state))
 
     def test_selected_scope_blocks_automatic_capture_and_preserves_completion_checks(self):
         catalog.update_selection(self.path, 'selected', ['task-a'], FakeReader, now=1000)

@@ -103,6 +103,30 @@ def locked(path):
                 fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
+def account_history(queue):
+    """Index previous bindings in ledger order, without reviving old deliveries."""
+    origins, unavailable, delivered = {}, {}, set()
+    for item in queue.values():
+        turn = (item.get('threadId'), item.get('turnId'))
+        if item.get('status') in {'reserved', 'sent', 'uncertain'}:
+            delivered.add(turn)
+        if item.get('exclusionReason') != 'account_rebound' or not item.get('accountId'):
+            continue
+        if not item.get('recoveryAccountSwitch'):
+            # A manual rebind starts a new reset baseline, even for the same turn.
+            identity = (*turn, item.get('windowKey'), item.get('capturedAt'))
+            origins[identity] = item['accountId']
+        account_turn = (*turn, item['accountId'])
+        hold = item.get('recoveryHold') or {}
+        if recovery_schedule.hold_reason(hold) == 'target_unavailable':
+            unavailable[account_turn] = hold
+        elif item.get('recoveryHoldReleasedAt'):
+            # Older clients cleared holds on every login change. Absence
+            # alone does not prove that a new work event released this hold.
+            unavailable.pop(account_turn, None)
+    return origins, unavailable, delivered
+
+
 def load(path):
     s = read_json(path)
     if not isinstance(s, dict) or type(s.get('version')) is not int or s['version'] != VERSION:
@@ -129,10 +153,25 @@ def load(path):
     if (not isinstance(scope, dict) or scope.get('mode') not in {'automatic', 'selected'}
             or not isinstance(scope.get('threads'), dict)):
         raise ValueError('Invalid saved target scope; no action authorized')
-    if not isinstance(s.get('queue'), dict) or not isinstance(s.get('runtime'), dict):
+    if (not isinstance(s.get('queue'), dict) or not isinstance(s.get('runtime'), dict)
+            or any(not isinstance(item, dict) for item in s['queue'].values())):
         raise ValueError('Invalid saved queue or activity')
     if not isinstance(s.get('excluded'), list) or any(not isinstance(t, str) for t in s['excluded']):
         raise ValueError('Invalid saved exclusions; no action authorized')
+    # Older automatic migrations only stored the previous login. A→B→A
+    # must still respect A's original reset. Do not guess from the last hop.
+    legacy = [item for item in s['queue'].values() if item.get('status') == 'pending'
+              and item.get('recoveryAccountSwitch') and 'captureAccountId' not in item]
+    if legacy:
+        origins, unavailable, _ = account_history(s['queue'])
+        for item in legacy:
+            turn = (item['threadId'], item.get('turnId'))
+            identity = (*turn, item.get('windowKey'), item.get('capturedAt'))
+            item['captureAccountId'] = origins.get(identity)
+            hold = unavailable.get((*turn, s['accountId']))
+            if hold and not item.get('recoveryHold'):
+                item['recoveryHold'] = hold.copy()
+            item['dueAt'] = recovery_schedule.due_at(s, item)
     return s
 
 
@@ -172,7 +211,7 @@ def quota(usage, limit_id):
                        and bucket.get('spendControlReached', False) is False
                        and bucket.get('rateLimitReachedType') is None
                        and all(x['used'] < 100 for x in windows),
-            'blockingReset': max([x['reset'] for x in windows if x['used'] >= 100] or [w['reset']])}
+            'blockingReset': max((x['reset'] for x in windows if x['used'] >= 100), default=0)}
 
 
 def validate_observation(obs, s, now):
@@ -221,7 +260,8 @@ def runtime_threads(s, now):
              'turnId': rt['turnId'], 'turnStartedAt': rt['startedAt'],
              'activityObservedAt': rt['seenAt'], 'purpose': 'task'}
             for tid, rt in s.get('runtime', {}).items()
-            if rt.get('active') and rt.get('purpose') == 'task' and rt.get('turnId')
+            if rt.get('active') and not rt.get('awaitingAccountActivity')
+            and rt.get('purpose') == 'task' and rt.get('turnId')
             and isinstance(rt.get('startedAt'), (int, float))
             and 0 <= now-rt.get('seenAt', 0) <= 90]
 
@@ -265,7 +305,7 @@ def expire(s, now):
     return changes
 
 
-def observe(s, obs, now, *, capture=True):
+def observe(s, obs, now, *, capture=True, planned_turn=None):
     if not s['enabled']:
         return {'enabled': False, 'due': [], 'scheduleMode': 'disabled', 'nextWakeAt': None}
     q, threads = validate_observation(obs, s, now)
@@ -280,7 +320,17 @@ def observe(s, obs, now, *, capture=True):
         return {'enabled': False, 'due': [], 'scheduleMode': 'disabled',
                 'nextWakeAt': None, 'reason': 'account_changed'}
     settings = s['settings']
-    s['lastQuota'] = {**q, 'observedAt': now}
+    newer = s.get('lastQuota', {})
+    if (newer.get('accountId') == s['accountId']
+            and obs['observedAt'] < newer.get('observedAt', 0) <= now+5):
+        # A monitor probe can finish while native status is still being read.
+        # Never rewind the quota clock or replace a newer block with stale credit.
+        if not newer.get('allowed') or newer.get('reset') != q['reset'] or (
+                newer.get('remaining', 0) < settings['threshold'] <= q['remaining']):
+            return {'enabled': True, 'due': [], 'scheduleMode': 'event',
+                    'nextWakeAt': None, 'reason': 'quota_changed_during_check'}
+    else:
+        s['lastQuota'] = {**q, 'observedAt': obs['observedAt']}
     changes = expire(s, now)
     if capture and q['remaining'] < settings['threshold'] and now < q['reset']:
         for t in threads.values():
@@ -311,6 +361,7 @@ def observe(s, obs, now, *, capture=True):
                 due = q['reset'] + settings['delaySeconds']
                 s['queue'][key] = {'threadId': t['id'], 'hostId': 'local',
                     'title': t.get('title', t['id']), 'windowKey': q['key'],
+                    'captureAccountId': s['accountId'],
                     'resetAt': q['reset'], 'dueAt': due, 'capturedAt': captured_at,
                     'expiresAt': due + settings['expiryHours']*3600,
                     'status': 'pending', 'capturePolicy': 2, 'captureSource': 'observed_running',
@@ -326,6 +377,10 @@ def observe(s, obs, now, *, capture=True):
             changes.append({'threadId': item['threadId'], 'status': 'excluded'})
             continue
         t = threads.get(item['threadId'])
+        # The native lookup can be older than a new hook captured while it
+        # was in flight. Only the turn in that lookup's plan may be retired.
+        if t and planned_turn is not None and item['turnId'] != planned_turn:
+            continue
         if item['threadId'] in s['excluded']:
             item['status'] = 'excluded'
         elif t:
@@ -341,6 +396,8 @@ def observe(s, obs, now, *, capture=True):
                 item.update(status='excluded', exclusionReason='unsupported_native_target')
                 changes.append({'threadId': item['threadId'], 'status': 'excluded'})
             elif (eligible(s, t) and t.get('status') == 'active' and q['allowed']
+                  and t.get('activityObservedAt', now) >= item['dueAt']
+                  and not t.get('stopping')
                   and now >= item['dueAt'] and (q['reset'] > item['resetAt']+60
                       or recovery_schedule.switched_account(s, item))):
                 # It is already working after recovery. Retire this old window
@@ -356,7 +413,8 @@ def observe(s, obs, now, *, capture=True):
                   and isinstance(t.get('evidence'), str) and t['evidence'].strip()
                   and now >= item['dueAt'] and (q['reset'] > item['resetAt'] + 60
                       or recovery_schedule.switched_account(s, item))
-                  and q['allowed'] and q['remaining'] >= settings['threshold']):
+                  and q['allowed'] and (q['remaining'] >= settings['threshold']
+                      or recovery_schedule.switched_account(s, item))):
                 due.append({'key': key, **item, 'message': settings['message']})
     pending = [i for i in s['queue'].values() if i['status'] == 'pending']
     actionable = recovery_schedule.pending(s, now)
@@ -373,9 +431,10 @@ def observe(s, obs, now, *, capture=True):
             'pendingCount': len(pending)}
 
 
-def reserve(s, obs, thread, window, now):
-    result = observe(s, obs, now, capture=False)
-    match = next((i for i in result['due'] if i['threadId'] == thread and i['windowKey'] == window), None)
+def reserve(s, obs, thread, window, now, *, planned_turn=None, planned_key=None):
+    result = observe(s, obs, now, capture=False, planned_turn=planned_turn)
+    match = next((i for i in result['due'] if i['threadId'] == thread and i['windowKey'] == window
+                  and (planned_key is None or i['key'] == planned_key)), None)
     if match is None:
         return {'accepted': False, **({'reason': result['reason']} if result.get('reason') else {})}
     item = s['queue'][match['key']]

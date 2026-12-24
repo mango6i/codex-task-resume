@@ -14,9 +14,11 @@ FAST_MARKER = 'Codex quota recovery fast path v1.'
 
 def switched_account(s, item):
     ready = item.get('accountSwitchReadyAt')
+    origin = item.get('captureAccountId')
     return (s['settings'].get('followCurrentAccount') is True
         and item.get('recoveryAccountSwitch') is True
         and item.get('accountId') == s['accountId']
+        and isinstance(origin, str) and bool(origin.strip()) and origin != s['accountId']
         and isinstance(item.get('previousAccountId'), str)
         and item['previousAccountId'] != s['accountId']
         and isinstance(ready, (int, float)) and not isinstance(ready, bool)
@@ -121,6 +123,25 @@ def _native_row(identifier, database, revision=False):
         raise ValueError('Native schedule metadata unavailable; recovery timing is not verified') from None
 
 
+def hold_reason(hold):
+    """Expose a stable category only. Older queues contain just a diagnostic string."""
+    if not hold:
+        return None
+    if not isinstance(hold, dict):
+        return 'check_failed'
+    code = hold.get('code')
+    if code in ('target_unavailable', 'quota_unavailable', 'status_unavailable', 'check_failed'):
+        return code
+    reason = str(hold.get('reason', '')).lower()
+    if 'no codex thread found' in reason:
+        return 'target_unavailable'
+    if 'live quota' in reason or 'read-only quota' in reason:
+        return 'quota_unavailable'
+    if 'recorded task status' in reason or 'native target unavailable' in reason:
+        return 'status_unavailable'
+    return 'check_failed'
+
+
 def pending(s, now, *, include_held=False):
     scope = s.get('selection', {})
     return [i for i in s.get('queue', {}).values() if i.get('status') == 'pending'
@@ -131,13 +152,29 @@ def pending(s, now, *, include_held=False):
             and (scope.get('mode') != 'selected' or i['threadId'] in scope.get('threads', {}))]
 
 
+def wake_candidates(s, items, now):
+    """Choose a timer without changing individual reset times or dropping late work."""
+    q = s.get('lastQuota', {})
+    fresh = q.get('accountId') == s['accountId'] and 0 <= now-q.get('observedAt', 0) <= 90
+    if fresh and q.get('remaining', 100) < s['settings']['threshold'] and q.get('reset', 0) > now:
+        # A missed earlier check must not pull a newly captured window forward
+        # while the old turn cannot pass the same-account reservation gate.
+        # A confirmed account switch with usable credit remains actionable.
+        current = [item for item in items if abs(item['resetAt']-q['reset']) <= 60
+                   and now < due_at(s, item) <= item['expiresAt']]
+        if current:
+            return [item for item in items if due_at(s, item) > now
+                    or (switched_account(s, item) and q.get('allowed') is True)]
+    return items
+
+
 def verify(s, identifier, due, now, database=None):
     if not s.get('enabled'):
         raise ValueError('Monitor is disabled')
     items = pending(s, now)
     if not items:
         raise ValueError('No recorded low-quota work; no recovery timer authorized')
-    if items and due < min(due_at(s, i) for i in items):
+    if due < min(due_at(s, i) for i in wake_candidates(s, items, now)):
         raise ValueError('Saved delay changed; recalculate the original recovery time')
     record = native_record(identifier, database)
     if (not record or record['kind'] != 'heartbeat' or record['status'] != 'ACTIVE'
@@ -154,18 +191,28 @@ def verify(s, identifier, due, now, database=None):
     return {'wakeAt': actual, 'nominalAt': nominal, 'verifiedAt': now}
 
 
-def request(s, state_path, now, database=None):
+def request(s, state_path, now, database=None, *, after_pass=False, skipped_early=()):
     items = pending(s, now)
     if not s.get('enabled') or not items:
         return None
     q = s.get('lastQuota', {})
     # Recorded work below the threshold is the only scheduling authority.
     # Healthy work must never create empty model-powered recovery checks.
-    due = min(due_at(s, i) for i in items)
+    block_until = 0
     reason = 'captured_work'
     if (q.get('accountId') == s['accountId'] and 0 <= now-q.get('observedAt', 0) <= 90
-            and not q.get('allowed') and q.get('blockingReset', 0) > now):
-        due = max(due, q['blockingReset']+s['settings']['delaySeconds'])
+            and q.get('allowed') is False and q.get('blockingReset', 0) > now):
+        block_until = q['blockingReset']+s['settings']['delaySeconds']
+    # A different pending turn cannot justify a wake for an expired candidate.
+    # After this pass, ambiguous overdue records must not cause a minute loop.
+    times = []
+    for item in wake_candidates(s, items, now):
+        wake = max(due_at(s, item), block_until)
+        if wake <= item['expiresAt'] and (not after_pass or wake > now or wake in skipped_early):
+            times.append(wake)
+    if not times:
+        return None
+    due = min(times)
     identifier = s.get('automationId')
     record = native_record(identifier, database) if identifier else None
     if record and (record['kind'] != 'heartbeat' or record['target_thread_id'] != s['controllerId']):
@@ -182,7 +229,9 @@ def request(s, state_path, now, database=None):
             offset = (native_nominal-actual)/1000
             if 0 < offset <= 600:
                 early_offset = offset+1
-    nominal = math.ceil(max(due, now+60)+early_offset)
+    # The configured delay is already in due. A late arm inside that delay
+    # must not add a second full minute to a still-future deadline.
+    nominal = math.ceil((max(due, now+5) if due > now else now+60)+early_offset)
     local = datetime.datetime.fromtimestamp(nominal, datetime.timezone.utc).astimezone()
     prompt = saved_prompt(record, state_path)
     args = {'mode': 'update' if record else 'create', 'kind': 'heartbeat',
@@ -192,7 +241,7 @@ def request(s, state_path, now, database=None):
     if record:
         args['id'] = identifier
         args['notificationPolicy'] = record.get('notification_policy')
-    cycle_due = min(due, saved_due) if isinstance(saved_due, (int, float)) else due
+    cycle_due = min(due, saved_due) if due <= now and isinstance(saved_due, (int, float)) else due
     recent_wake = (bool(record) and record['status'] == 'ACTIVE'
                    and isinstance(last_run, (int, float)) and not isinstance(last_run, bool)
                    and cycle_due <= last_run/1000 <= now and now-last_run/1000 < 600)

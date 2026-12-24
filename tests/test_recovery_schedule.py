@@ -156,6 +156,37 @@ class RecoverySchedule(unittest.TestCase):
         self.change(next_run_at=1250000, next_run_nominal_at=1220000)
         self.assertEqual(timers.request(self.s, self.path, 1000, self.db)['nominalAt'], 1220)
 
+    def test_failed_earlier_window_cannot_pull_fresh_work_before_reset(self):
+        # Previous heartbeat failed before its runner could examine the queue.
+        old = next(iter(self.s['queue'].values()))
+        self.s['scheduledFor'] = old['dueAt']
+        core.observe(self.s, observation(1600, 99, 3000, id='current', turnId='new'), 1600)
+        self.change(status='ACTIVE', last_run_at=1300000, next_run_at=1660000, next_run_nominal_at=1660000)
+        result = timers.request(self.s, self.path, 1600, self.db)
+        self.assertEqual(result['dueAt'], 3120)
+        self.assertEqual(result['arguments']['id'], 'existing')
+        self.assertFalse(result['recentRecoveryWake'])
+        self.assertEqual((old['status'], old['dueAt']), ('pending', 1220))
+        with self.assertRaises(ValueError):
+            timers.verify(self.s, 'existing', 1220, 1600, self.db)
+        self.change(next_run_at=3120000, next_run_nominal_at=3120000)
+        self.assertEqual(timers.verify(self.s, 'existing', 3120, 1600, self.db)['wakeAt'], 3120)
+        self.s['lastQuota'].update(remaining=90, observedAt=1610)
+        self.assertEqual(timers.request(self.s, self.path, 1610, self.db)['dueAt'], 1220)
+
+    def test_late_arm_preserves_remaining_seconds_of_saved_delay(self):
+        self.s['settings']['delaySeconds'] = 60
+        result = timers.request(self.s, self.path, 1140, self.db)
+        self.assertEqual((result['dueAt'], result['nominalAt']), (1160, 1160))
+
+    def test_cross_account_immediate_recovery_survives_another_low_window(self):
+        self.s['settings']['followCurrentAccount'] = True
+        old = next(iter(self.s['queue'].values()))
+        old.update(accountId='a', previousAccountId='b', captureAccountId='b',
+                   recoveryAccountSwitch=True, accountSwitchReadyAt=1500)
+        core.observe(self.s, observation(1600, 99, 3000, id='current', turnId='new'), 1600)
+        self.assertEqual(timers.request(self.s, self.path, 1600, self.db)['dueAt'], 1500)
+
     def test_recovery_status_is_compact_read_only_and_excludes_send_history(self):
         self.s['queue']['sent-record'] = {'status': 'sent', 'token': 'private-send-token'}
         self.s['runtime']['unrelated'] = {'private': 'not needed for dispatch'}

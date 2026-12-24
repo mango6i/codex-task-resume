@@ -36,6 +36,14 @@ html,body{height:100%;overflow:hidden}
 .help-page{padding-bottom:14px}.steps{margin-bottom:16px;gap:10px}.step{padding:14px}.help-block{margin-bottom:16px}.scope-banner{padding:10px 12px;margin-bottom:12px;line-height:1.7}
 .task-phase{margin-left:auto;font-size:11px;font-weight:600;color:var(--accent-text)}.task-phase[data-warning=true]{color:var(--amber)}
 .tasks-layout{min-width:0}.task-sidebar{min-width:0}.task-catalog{min-width:0}.task-sidebar .section-head{flex-wrap:wrap}.task-sidebar .scope-banner{margin-bottom:10px}
+.candidate-list{max-height:13rem;overflow-y:auto;list-style:none;padding:0;margin:6px 0 0}
+.candidate-list li{display:flex;align-items:baseline;flex-wrap:wrap;gap:3px 14px;padding:7px 0;overflow-wrap:anywhere}
+.candidate-list li+li{border-top:1px solid var(--border)}
+.candidate-list strong{flex:1 1 15rem;min-width:0;font-size:13px}
+.candidate-list span{font-size:12px;color:var(--accent-text);font-variant-numeric:tabular-nums}
+.candidate-list [data-held=true],#monitor-stale{color:var(--amber)}
+#task-list .task-badge[data-state=queued]{color:var(--accent-text);background:var(--accent-soft)}
+#task-list .task-badge[data-state=held]{color:var(--amber);background:var(--amber-bg)}
 .monitor-metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px 12px;margin:2px 0 11px}.monitor-metrics>div{display:flex;flex-direction:column;gap:1px;min-width:0}.monitor-metrics small{font-size:10px;color:var(--muted)}.monitor-metrics strong{font-size:17px;font-weight:650;line-height:1.4;color:var(--text);font-variant-numeric:tabular-nums}
 @media(min-width:461px) and (max-width:1099px){.monitor-metrics{grid-template-columns:repeat(4,minmax(0,1fr))}}
 @media(min-width:1100px){.tasks-layout{display:grid;grid-template-columns:292px minmax(0,1fr);gap:18px;align-items:start}.task-sidebar .task-phase{margin-left:0}.task-sidebar .scope-option{line-height:1.75}.task-sidebar .scope-banner{font-size:11px}.task-catalog .task-toolbar{margin-top:10px}}
@@ -163,6 +171,12 @@ html,body{height:100%;overflow:hidden}
 <div id="panel-tasks" role="tabpanel" aria-labelledby="tab-tasks" hidden>
  <div class="page help-page">
   <div class="help-intro"><div class="eyebrow">ONE PLACE · ALL LOCAL TASKS</div><h1>统一管理续接对话</h1><p>设置只需保存一次。勾选仅限制监控范围；只有本轮低额度时实际运行的任务才会记录。</p></div>
+  <p id="monitor-stale" class="hint" role="status" hidden>状态刷新失败，正在显示上次读取的记录。</p>
+  <p class="hint" id="delivery-timing" hidden></p>
+  <section class="card" id="candidate-panel" aria-labelledby="candidate-heading" hidden>
+   <h2 id="candidate-heading">已记录的任务</h2>
+   <ul class="candidate-list" id="candidate-list"></ul>
+  </section>
   <div class="tasks-layout"><aside class="task-sidebar" aria-label="检测状态与续接范围">
   <section class="card"><div class="section-head"><span class="number">01</span><h2>当前检测与排程</h2><span class="task-phase" id="task-phase">尚未读取</span></div><div id="task-monitor" class="monitor-metrics">点击刷新，读取本地对话、额度和排程记录。</div><p class="hint" id="task-monitor-detail">勾选不会启动对话。候选必须绑定本轮实际运行的任务；记录后还需有效恢复排程。</p></section>
   <section class="card"><div class="section-head"><span class="number">02</span><h2>选择续接范围</h2><span class="meta">全局生效</span></div>
@@ -228,7 +242,12 @@ el('project-home').addEventListener('click',async event=>{
 });
 function setStatus(text,tone=''){el('status').textContent=text;el('status').dataset.tone=tone;el('footer').dataset.tone=tone;el('status-icon').setAttribute('href',busy||loading?'#spinner':tone==='error'?'#info':'#check');el('footer').classList.toggle('loading',loading);el('footer').classList.toggle('saving',busy);}
 function values(){return Object.fromEntries(ids.map(id=>[id,el(id).type==='checkbox'?el(id).checked:id==='message'?el(id).value:Number(el(id).value)]));}
-function changes(){const current=values();return Object.fromEntries(ids.filter(id=>saved&&current[id]!==saved[id]).map(id=>[id,current[id]]));}
+function changes(){
+ const current=values();
+ // Browsers normalize textarea line endings. A settings-only save must keep the original prompt.
+ const baseline=saved&&{...saved,message:saved.message.replace(/\r\n?/g,'\n')};
+ return Object.fromEntries(ids.filter(id=>baseline&&current[id]!==baseline[id]).map(id=>[id,current[id]]));
+}
 function preview(){
  if(!saved)return;
  const v=values(),count=Object.keys(changes()).length,threshold=Number.isFinite(v.threshold)?v.threshold:0,delay=Number.isFinite(v.delayMinutes)?v.delayMinutes:0;
@@ -243,16 +262,44 @@ function preview(){
 }
 function renderQuota(){
  const q=liveQuota?.quota,m=liveQuota?.monitor,valid=q&&Number.isFinite(q.resetAt),delay=saved?values().delayMinutes:0;
- const reset=valid?timeText(q.resetAt):t('暂未获取'),due=valid&&Number.isFinite(delay)?timeText(q.resetAt+Math.round(delay*60)):t('暂未获取');
+ const reset=valid?timeText(q.resetAt):t('暂未获取');
+ const previewDue=valid&&Number.isFinite(delay)?q.resetAt+Math.round(delay*60):null;
+ const verified=m?.scheduled&&Number.isFinite(m.scheduledFor)&&delay===saved?.delayMinutes;
+ const due=timeText(verified?m.scheduledFor:previewDue);
  el('live-quota').textContent=q?q.remaining+'%':'—';el('live-reset').textContent=reset;el('live-due').textContent=due;
  el('preview-reset').textContent=reset;el('example-time').textContent=due;
- const note=valid?t('实际刷新 {reset} · 预计复查 {due}（{state}）',{reset,due,state:t(m?.scheduled?'已记录排程':'尚未排程')}):t('暂未获取');
+ const note=valid?t('实际刷新 {reset} · 预计复查 {due}（{state}）',{reset,due,state:t(verified?'已记录排程':delay!==saved?.delayMinutes?'未保存预览':'尚未排程')}):t('暂未获取');
  el('example-note').textContent=note;
 }
+let monitorRevision=0;
+function quotaNote(data){
+ if(data.stale)return t('刷新暂未成功，显示 {time} 的最近成功数据；稍后可重试。',{time:timeText(data.quota.readAt)});
+ if(data.monitor?.hookTrust==='disabled')return t('任务检测脚本已关闭，请在客户端的钩子设置中启用。');
+ if(data.monitor?.hookTrust==='review_required')return t('任务检测未运行：请到设置 → Hooks 审核并信任检测脚本。当前不会记录候选或建立续接排程。');
+ if(data.monitor?.hookTrust==='unavailable')return t('无法确认客户端的任务检测能力，请检查插件连接。额度查询正常不代表检测脚本可用。');
+ return t(saved?.followCurrentAccount===false?'自动跟随已关闭。切换账号后请手动识别当前账号。':'自动跟随当前账号；预计复查须有原生排程。');
+}
 async function refreshQuota(){
- if(quotaBusy||busy)return;quotaBusy=true;el('quota-refresh').disabled=true;el('account-bind').disabled=true;el('quota-note').textContent=t('正在读取额度…');
- try{const response=await call('quota.read',{});liveQuota=resultData(response);if(saved&&typeof liveQuota.monitor?.enabled==='boolean'){const dirty=el('monitoringEnabled').checked!==saved.monitoringEnabled;saved.monitoringEnabled=liveQuota.monitor.enabled;if(!dirty)el('monitoringEnabled').checked=saved.monitoringEnabled;}renderQuota();el('quota-note').textContent=['review_required','disabled'].includes(liveQuota.monitor?.hookTrust)?t('任务检测未运行：请到设置 → Hooks 审核并信任检测脚本。当前不会记录候选或建立续接排程。'):liveQuota.stale?t('刷新暂未成功，显示 {time} 的最近成功数据；稍后可重试。',{time:timeText(liveQuota.quota.readAt)}):t('自动跟随当前账号；预计复查须有原生排程。');}
- catch(error){liveQuota=null;renderQuota();el('quota-note').textContent=t('读取额度失败：')+t(error.message);}
+ if(quotaBusy||busy||taskBusy)return;
+ const revision=monitorRevision;
+ quotaBusy=true;el('quota-refresh').disabled=true;el('account-bind').disabled=true;
+ if(!liveQuota)el('quota-note').textContent=t('正在读取额度…');
+ try{
+  const data=resultData(await call('quota.read',{}));
+  if(revision!==monitorRevision)return;
+  if(saved&&typeof data.monitor?.enabled==='boolean'){
+   const dirty=el('monitoringEnabled').checked!==saved.monitoringEnabled;
+   saved.monitoringEnabled=data.monitor.enabled;
+   if(!dirty)el('monitoringEnabled').checked=saved.monitoringEnabled;
+  }
+  if(data.monitor)renderMonitor(data);
+  else{liveQuota=data;renderQuota();el('quota-note').textContent=quotaNote(data);}
+ }catch(error){
+  if(revision!==monitorRevision)return;
+  el('monitor-stale').hidden=!liveQuota?.monitor;
+  liveQuota=liveQuota?.monitor?{monitor:liveQuota.monitor}:null;
+  renderQuota();el('quota-note').textContent=t('读取额度失败：')+t(error.message);
+ }
  finally{quotaBusy=false;controls();}
 }
 el('quota-refresh').addEventListener('click',refreshQuota);
@@ -262,8 +309,9 @@ el('account-bind').addEventListener('click',async()=>{
  try{
   const data=resultData(await call('account.rebind',{confirmed:true}));
   if(data.changed){const dirty=el('monitoringEnabled').checked!==saved.monitoringEnabled;saved.monitoringEnabled=data.values.monitoringEnabled;if(!dirty)el('monitoringEnabled').checked=data.values.monitoringEnabled;}
-  liveQuota=data;renderQuota();
-  const detail=data.changed?t('已绑定当前账号，并按该账号刷新时间更新候选。参数、范围和监控开关已保留，旧记录已备份。')+' '+t(data.values.monitoringEnabled?'自动续接已开启，等待任务事件核验排程。':'自动续接保持关闭。'):t('当前账号已绑定，无需重复关联。');
+  if(data.monitor)renderMonitor(data);
+  else{liveQuota=data;renderQuota();}
+  const detail=data.changed?t('已识别当前账号。参数、范围和监控开关已保留，旧记录已备份。')+' '+t(data.values.monitoringEnabled?'自动续接已开启，等待任务事件核验排程。':'自动续接保持关闭。'):t('当前账号已绑定，无需重复关联。');
   el('quota-note').textContent=detail;setStatus(detail,'success');feedback(t(data.changed?'账号绑定成功':'账号已绑定'),detail);
  }catch(error){setStatus(t('绑定失败：')+error.message,'error');feedback(t('账号未重新绑定'),error.message,'error');}
  finally{busy=false;el('account-bind').textContent=t('识别当前账号');controls();}
@@ -275,46 +323,202 @@ function resultData(result){if(result?.isError)throw new Error(result.content?.f
 function unpack(result){const data=resultData(result);if(!data?.values)throw new Error(t('客户端没有返回有效设置。'));const setup=result?._meta?.['skillhub/setup'];if(setup){el('setup-text').textContent=setup.configured?t('控制对话已初始化 · 脚本信任请在客户端确认'):t('尚未初始化控制对话');el('setup-state').dataset.state=setup.configured?'configured':'needed';}else{el('setup-text').textContent=t('脚本信任与初始化请按指南确认');}return data.values;}
 async function call(name,args){return request('tools/call',{name,arguments:args},['quota.read','tasks.list','tasks.select','account.rebind'].includes(name)?40000:15000);}
 let taskLoaded=false,taskBusy=false,taskRows=[],taskNext=null,taskChosen=new Set(),taskSaved=new Set(),taskSavedMode='automatic',taskConfirmed=false;
+let taskRevision=null;
+const taskBadges=new Map(),candidateById=new Map();
+const holdReasons={
+ target_unavailable:t('客户端找不到这条本地对话'),
+ quota_unavailable:t('暂时无法读取额度'),
+ status_unavailable:t('暂时无法确认任务状态'),
+ check_failed:t('本次恢复检查失败')
+};
+function candidateStatus(item){
+ if(item.held){
+  const reason=Object.hasOwn(holdReasons,item.reason)?holdReasons[item.reason]:holdReasons.check_failed;
+  return t('已暂缓 · {reason}',{reason});
+ }
+ if(!Number.isFinite(item.dueAt))return t('待续接');
+ if(item.dueAt<=Date.now()/1000)return t('待续接 · 已到复查时间');
+ const due=new Date(item.dueAt*1000).toLocaleString(window.TaskResumeI18n.language,
+  {month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false});
+ return t('待续接 · 最早复查 {time}',{time:due});
+}
+function renderCandidates(candidates){
+ const list=el('candidate-list');
+ const titles=new Map(taskRows.map(row=>[row.id,row.title]));
+ const content=document.createDocumentFragment();
+ candidateById.clear();
+ for(const item of candidates){
+  if(!item?.threadId)continue;
+  const id=String(item.threadId);
+  const title=[titles.get(id),item.title].find(name=>typeof name==='string'&&name.trim()&&name!==id&&name!=='未命名对话');
+  const row=document.createElement('li'),name=document.createElement('strong'),status=document.createElement('span');
+  name.textContent=title||t('对话 {id}',{id:id.length>12?'…'+id.slice(-8):id});
+  name.title=id;
+  status.textContent=candidateStatus(item);
+  status.dataset.held=String(item.held);
+  row.append(name,status);content.append(row);
+  if(!candidateById.has(id)||!item.held)candidateById.set(id,item);
+ }
+ list.replaceChildren(content);
+ el('candidate-panel').hidden=!list.childElementCount;
+ // Keep focus, the current search, loaded pages and any unsaved selection intact.
+ for(const badge of taskBadges.values())renderBadge(badge.element,badge.item);
+}
+function renderBadge(status,item){
+ const candidate=item.selectable&&candidateById.get(item.id);
+ if(candidate){
+  status.dataset.state=candidate.held?'held':'queued';
+  status.textContent=t(candidate.held?'已暂缓':'待续接');
+  status.title=candidateStatus(candidate);
+  return;
+ }
+ delete status.dataset.state;
+ const labels={observed_active:'运行活动已记录',stale_active:'活动记录待更新',observed_stopped:'回合已结束'};
+ status.textContent=t(item.selectable?labels[item.activity]||'尚无任务事件':'不可选');
+ status.title=item.reason?t(item.reason):'';
+ if(item.lastEventAt){
+  status.textContent+=' · '+timeText(item.lastEventAt);
+  status.title=t('事件时间：{time}；发送前仍需原生状态复查。',{time:new Date(item.lastEventAt*1000).toLocaleString(window.TaskResumeI18n.language)});
+ }
+}
 const taskPhases={recovery_held:t('候选读取失败 · 已暂停重试'),hooks_unavailable:t('检测能力未确认'),hooks_blocked:t('检测脚本待审核'),setup_required:t('尚未初始化'),disabled:t('监控已关闭'),waiting_threshold:t('等待低额度触发'),low_quota:t('已达低额度条件'),pending_unscheduled:t('候选已记录 · 未排程'),schedule_record:t('恢复检查已排程')};
+function renderDeliveryTiming(timing){
+ const line=el('delivery-timing');
+ line.hidden=!timing;
+ if(!timing){line.textContent='';return;}
+ const format=seconds=>new Date(seconds*1000).toLocaleString(window.TaskResumeI18n.language,
+   {month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
+ const parts=[t('最近发送记录'),t('计划复查 {time}',{time:format(timing.dueAt)})];
+ if(timing.wokeAt)parts.push(t('客户端唤醒 {time}',{time:format(timing.wokeAt)}));
+ if(timing.startedAt)parts.push(t('开始核验 {time}',{time:format(timing.startedAt)}));
+ parts.push(t('确认送达 {time}',{time:format(timing.confirmedAt)}));
+ line.textContent=parts.join(' · ');
+}
 function renderMonitor(data){
  const monitor=data.monitor,quota=data.quota,phase=monitor.phase;
  const reset=timeText(quota.resetAt);liveQuota=data;renderQuota();
+ el('quota-note').textContent=quotaNote(data);
+ el('monitor-stale').hidden=!data.stale;
+ renderDeliveryTiming(monitor.lastDelivery);
+ const held=monitor.heldCount??0;
+ const readyCount=monitor.readyCount??Math.max(0,(monitor.pendingCount??0)-held);
+ renderCandidates(Array.isArray(monitor.candidates)?monitor.candidates:[]);
  el('task-phase').textContent=taskPhases[phase]||t('状态待核验');el('task-phase').dataset.warning=String(['pending_unscheduled','low_quota','setup_required','recovery_held','hooks_unavailable','hooks_blocked'].includes(phase));
  el('task-monitor').replaceChildren();
- for(const [label,value] of [[t('剩余额度'),quota.remaining+'%'],[t('刷新时间'),reset],[t('触发阈值'),'< '+monitor.threshold+'%'],[t('已选对话'),monitor.selectedCount??taskSaved.size],[t('待续接'),monitor.pendingCount+t(' 个')],[t('暂缓候选'),(monitor.heldCount||0)+t(' 个')],[t('最近成功检测'),monitor.lastCheckedAt?timeText(monitor.lastCheckedAt):t('暂无记录')],[t('检测服务'),t(monitor.serviceConnected?'服务已连接':'尚无服务心跳')],[t('最近任务事件'),monitor.lastEventAt?timeText(monitor.lastEventAt):t('暂无记录')],[t('续接排程'),monitor.scheduledFor?timeText(monitor.scheduledFor):t('尚未排程')]]){const item=document.createElement('div'),caption=document.createElement('small'),number=document.createElement('strong');caption.textContent=label;number.textContent=value;item.append(caption,number);el('task-monitor').append(item);}
- const detail={recovery_held:t('记录的候选暂时无法读取，已保留并停止重复唤醒。该任务出现新的运行事件后会重新检测；不会改向其他对话发送。'),hooks_unavailable:t('无法确认客户端的任务检测能力，请检查插件连接。额度查询正常不代表检测脚本可用。'),hooks_blocked:t('客户端已阻止任务检测脚本。请到设置 → Hooks，审核并信任“Codex 任务续接”的检测脚本。额度读取正常不代表任务记录已启用。'),setup_required:t('先初始化一个全局控制对话；无需在每个目标对话发送设置指令。'),disabled:t('参数和对话选择已保留。监控开关关闭，后续不会自动发送。'),waiting_threshold:t('当前额度尚未低于 ')+monitor.threshold+t('%，暂不入队。只有低额度时实际运行的任务才会记录；勾选的空闲对话不会入队。目前没有恢复排程。'),low_quota:t('额度已低于阈值，但尚无待续接候选。需确认目标范围与检测脚本；目前没有恢复排程。'),pending_unscheduled:t('已有 ')+monitor.pendingCount+t(' 个候选，尚未安排恢复检查，不能保证到时自动续接。'),schedule_record:t('已核验客户端排程已启用，并绑定此控制对话；到时仍需检查额度和原任务状态。')};
+ const metrics=[
+  [t('剩余额度'),quota.remaining+'%'],[t('刷新时间'),reset],
+  [t('触发阈值'),'< '+monitor.threshold+'%'],[t('已选对话'),monitor.selectedCount??taskSaved.size],
+  [t('待续接'),readyCount+t(' 个')],[t('暂缓候选'),held+t(' 个')],
+  [t('最近成功检测'),monitor.lastCheckedAt?timeText(monitor.lastCheckedAt):t('暂无记录')],
+  [t('检测服务'),t(monitor.serviceConnected?'服务已连接':'尚无服务心跳')],
+  [t('最近任务事件'),monitor.lastEventAt?timeText(monitor.lastEventAt):t('暂无记录')],
+  [t('续接排程'),monitor.scheduledFor?timeText(monitor.scheduledFor):t('尚未排程')]
+ ];
+ for(const [label,value] of metrics){
+  const item=document.createElement('div'),caption=document.createElement('small'),number=document.createElement('strong');
+  caption.textContent=label;number.textContent=value;item.append(caption,number);el('task-monitor').append(item);
+ }
+ const detail={
+  recovery_held:t('记录的候选暂时无法读取，已保留并停止重复唤醒。该任务出现新的运行事件后会重新检测；不会改向其他对话发送。'),
+  hooks_unavailable:t('无法确认客户端的任务检测能力，请检查插件连接。额度查询正常不代表检测脚本可用。'),
+  hooks_blocked:t('客户端已阻止任务检测脚本。请到设置 → Hooks，审核并信任“Codex 任务续接”的检测脚本。额度读取正常不代表任务记录已启用。'),
+  setup_required:t('先初始化一个全局控制对话；无需在每个目标对话发送设置指令。'),
+  disabled:t('参数和对话选择已保留。监控开关关闭，后续不会自动发送。'),
+  waiting_threshold:t('当前额度尚未低于 {threshold}%，暂不入队。只有低额度时实际运行的任务才会记录；勾选的空闲对话不会入队。目前没有恢复排程。',{threshold:monitor.threshold}),
+  low_quota:t('额度已低于阈值，但尚无待续接候选。需确认目标范围与检测脚本；目前没有恢复排程。'),
+  pending_unscheduled:t('已有 {count} 个候选，尚未安排恢复检查，不能保证到时自动续接。',{count:readyCount}),
+  schedule_record:t('已核验客户端排程已启用，并绑定此控制对话；到时仍需检查额度和原任务状态。')
+ };
+ if(phase==='hooks_blocked'&&monitor.hookTrust==='disabled'){
+  el('task-phase').textContent=t('检测脚本已关闭');
+  detail.hooks_blocked=t('任务检测脚本已关闭，请在客户端的钩子设置中启用。');
+ }
  el('task-monitor-detail').textContent=(detail[phase]||t('请刷新并核对初始化、监控开关及排程记录。'))+(monitor.lastProbeError?' '+t('检测失败，请刷新额度并检查客户端连接。'):'')+(monitor.scheduleError?' '+t('排程未生效，请重新检查恢复计划。'):'');
- return taskPhases[phase]||t('状态待核验');
+ return el('task-phase').textContent;
 }
 function taskMode(){return document.querySelector('input[name="task-mode"]:checked').value;}
-function taskControls(){el('task-select-all').disabled=taskBusy||!taskLoaded||!visibleTasks().some(x=>x.selectable);el('task-clear').disabled=taskBusy||!taskChosen.size;const dirty=taskMode()!==taskSavedMode||taskChosen.size!==taskSaved.size||[...taskChosen].some(id=>!taskSaved.has(id));el('task-save').disabled=!taskLoaded||taskBusy||!dirty;const confirmed=taskConfirmed&&!dirty&&!taskBusy;el('task-save').dataset.saved=String(confirmed);el('task-save').textContent=taskBusy?t('正在处理…'):confirmed?t('已保存选择'):t('保存选择');el('task-refresh').disabled=taskBusy;el('task-more').disabled=taskBusy;el('task-count').textContent=!taskLoaded&&taskBusy?t('正在读取本地对话…'):t('已选 ')+taskChosen.size+t(' 个 · 已读取 ')+taskRows.length+t(' 个')+(dirty?t(' · 有未保存的选择'):'');}
+function taskDirty(){
+ return taskMode()!==taskSavedMode||taskChosen.size!==taskSaved.size||[...taskChosen].some(id=>!taskSaved.has(id));
+}
+function taskControls(){
+ for(const input of document.querySelectorAll('input[name="task-mode"]'))input.disabled=taskBusy||!taskLoaded;
+ el('task-select-all').disabled=taskBusy||!taskLoaded||!visibleTasks().some(x=>x.selectable);
+ el('task-clear').disabled=taskBusy||!taskChosen.size;
+ const dirty=taskDirty();
+ el('task-save').disabled=!taskLoaded||taskBusy||!dirty;
+ const confirmed=taskConfirmed&&!dirty&&!taskBusy;
+ el('task-save').dataset.saved=String(confirmed);
+ el('task-save').textContent=taskBusy?t('正在处理…'):confirmed?t('已保存选择'):t('保存选择');
+ el('task-refresh').disabled=taskBusy;
+ el('task-more').disabled=taskBusy;
+ el('task-count').textContent=!taskLoaded&&taskBusy?t('正在读取本地对话…'):t('已选 ')+taskChosen.size+t(' 个 · 已读取 ')+taskRows.length+t(' 个')+(dirty?t(' · 有未保存的选择'):'');
+}
 function visibleTasks(){const query=el('task-search').value.toLowerCase();return taskRows.filter(t=>(t.title+' '+t.project).toLowerCase().includes(query));}
 function taskRender(){
- const query=el('task-search').value.toLowerCase();const list=el('task-list');list.replaceChildren();
+ const list=el('task-list');list.replaceChildren();taskBadges.clear();
  for(const item of visibleTasks()){
   const row=document.createElement('label');row.className='task-row';const check=document.createElement('input');check.type='checkbox';check.checked=taskChosen.has(item.id);check.disabled=!item.selectable||taskBusy;check.setAttribute('aria-label',t('选择 ')+item.title);
   check.addEventListener('change',()=>{check.checked?taskChosen.add(item.id):taskChosen.delete(item.id);taskControls();});
   const text=document.createElement('div');const title=document.createElement('strong');title.textContent=item.title;const project=document.createElement('small');project.textContent=item.project||t('无本地项目');text.append(title,project);
-  const status=document.createElement('span');status.className='task-badge';status.textContent=!item.selectable?t('不可选'):item.activity==='observed_active'?t('运行活动已记录'):item.activity==='stale_active'?t('活动记录待更新'):item.activity==='observed_stopped'?t('回合已结束'):t('尚无任务事件');if(item.lastEventAt){status.textContent+=' · '+timeText(item.lastEventAt);status.title=t('事件时间：{time}；发送前仍需原生状态复查。',{time:new Date(item.lastEventAt*1000).toLocaleString(window.TaskResumeI18n.language)});}else if(item.reason)status.title=t(item.reason);row.append(check,text,status);list.append(row);
+  const status=document.createElement('span');status.className='task-badge';
+  taskBadges.set(item.id,{element:status,item});renderBadge(status,item);
+  row.append(check,text,status);list.append(row);
  }
  if(!list.children.length){const empty=document.createElement('p');empty.className='hint';empty.textContent=!taskLoaded&&taskBusy?t('正在读取本地对话…'):taskRows.length?t('没有匹配的对话'):t('没有读到支持的本地对话。');list.append(empty);}
  el('task-more').hidden=!taskNext;taskControls();
 }
 function taskResult(response){return resultData(response);}
-async function refreshTasks(more=false){
- if(taskBusy)return;taskBusy=true;taskRender();el('task-status').textContent=t('正在只读加载本地对话，不调用模型…');
+function syncSelection(selection,manual){
+ const dirty=taskLoaded&&taskDirty();
+ if(dirty&&!manual)return false;
+ const latest=new Set(selection.threadIds);
+ const changed=taskLoaded&&(selection.mode!==taskSavedMode||latest.size!==taskSaved.size||[...latest].some(id=>!taskSaved.has(id)));
+ const chosen=new Set(latest);
+ if(dirty){
+  // Reapply only the user's changes to the scope that another window saved.
+  for(const id of taskSaved)if(!taskChosen.has(id))chosen.delete(id);
+  for(const id of taskChosen)if(!taskSaved.has(id))chosen.add(id);
+ }
+ if(!dirty||taskMode()===taskSavedMode){
+  for(const input of document.querySelectorAll('input[name="task-mode"]'))input.checked=input.value===selection.mode;
+ }
+ taskChosen=chosen;taskSaved=latest;taskSavedMode=selection.mode;
+ taskRevision=selection.revision??null;
+ if(changed)taskConfirmed=false;
+ return dirty&&changed;
+}
+async function refreshTasks(more=false,manual=false){
+ if(taskBusy)return;
+ monitorRevision++;taskBusy=true;taskRender();el('task-status').textContent=t('正在只读加载本地对话，不调用模型…');
  try{const data=taskResult(await call('tasks.list',more&&taskNext?{cursor:taskNext}:{}));
-  if(!taskLoaded){taskChosen=new Set(data.selection.threadIds);taskSaved=new Set(taskChosen);taskSavedMode=data.selection.mode;document.querySelector('input[name="task-mode"][value="'+taskSavedMode+'"]').checked=true;}
+  const merged=syncSelection(data.selection,manual);
   taskRows=more?[...new Map([...taskRows,...data.threads].map(t=>[t.id,t])).values()]:data.threads;taskNext=data.nextCursor;taskLoaded=true;
   renderMonitor(data);
-  el('task-status').textContent=t('读取完成。勾选后点击保存选择；不会向对话发送设置消息。');
+  el('task-status').textContent=merged?t('已合并其他窗口保存的范围和本页草稿，请核对后保存。'):t('读取完成。勾选后点击保存选择；不会向对话发送设置消息。');
  }catch(error){el('task-status').textContent=t(taskLoaded?'刷新失败，保留上次列表：':'读取失败：')+error.message;}
  finally{taskBusy=false;taskRender();}
 }
 el('task-select-all').addEventListener('click',()=>{if(taskBusy)return;const next=new Set([...taskChosen,...visibleTasks().filter(x=>x.selectable).map(x=>x.id)]);if(next.size>200){feedback(t('续接范围未保存'),t('最多选择 200 个对话，请缩小搜索范围。'),'error');return;}taskChosen=next;hideFeedback();taskRender();});
 el('task-clear').addEventListener('click',()=>{if(taskBusy)return;taskChosen.clear();hideFeedback();taskRender();});
-el('task-refresh').addEventListener('click',()=>refreshTasks());el('task-more').addEventListener('click',()=>refreshTasks(true));el('task-search').addEventListener('input',taskRender);document.querySelectorAll('input[name="task-mode"]').forEach(input=>input.addEventListener('change',taskControls));
-el('task-save').addEventListener('click',async()=>{if(taskBusy)return;taskBusy=true;hideFeedback();taskControls();try{const data=taskResult(await call('tasks.select',{mode:taskMode(),threadIds:[...taskChosen]}));taskSaved=new Set(data.threadIds);taskChosen=new Set(taskSaved);taskSavedMode=data.mode;taskConfirmed=true;const phase=renderMonitor(data);const historical=data.unavailableThreadIds?.length||0;const note=historical?' '+t('已保留 {count} 个暂未读取的历史选择；仅保存范围，不会入队或启动任务。',{count:historical}):'';el('task-status').textContent=t('全局选择已保存 · ')+data.threadIds.length+t(' 个对话 · ')+phase+note;feedback(t('续接范围已保存'),data.threadIds.length+t(' 个对话 · ')+phase+t('。未向任何对话发送消息。')+note);}catch(error){el('task-status').textContent=t('保存失败：')+error.message;feedback(t('续接范围未保存'),t(error.message),'error');}finally{taskBusy=false;taskRender();}});
+el('task-refresh').addEventListener('click',()=>refreshTasks(false,true));el('task-more').addEventListener('click',()=>refreshTasks(true));el('task-search').addEventListener('input',taskRender);document.querySelectorAll('input[name="task-mode"]').forEach(input=>input.addEventListener('change',taskControls));
+el('task-save').addEventListener('click',async()=>{
+ if(taskBusy||!taskLoaded||!taskDirty())return;
+ const args={mode:taskMode(),threadIds:[...taskChosen]};
+ if(taskRevision!==null)args.expectedRevision=taskRevision;
+ monitorRevision++;taskBusy=true;hideFeedback();taskRender();
+ try{
+  const data=taskResult(await call('tasks.select',args));
+  taskSaved=new Set(data.threadIds);taskChosen=new Set(taskSaved);taskSavedMode=data.mode;
+  taskRevision=data.revision??null;taskConfirmed=true;
+  const phase=renderMonitor(data);
+  const historical=data.unavailableThreadIds?.length||0;
+  const note=historical?' '+t('已保留 {count} 个暂未读取的历史选择；仅保存范围，不会入队或启动任务。',{count:historical}):'';
+  el('task-status').textContent=t('全局选择已保存 · ')+data.threadIds.length+t(' 个对话 · ')+phase+note;
+  feedback(t('续接范围已保存'),data.threadIds.length+t(' 个对话 · ')+phase+t('。未向任何对话发送消息。')+note);
+ }catch(error){
+  el('task-status').textContent=t('保存失败：')+t(error.message);feedback(t('续接范围未保存'),t(error.message),'error');
+ }finally{taskBusy=false;taskRender();}
+});
 function showTab(name,focus=false){
  hideFeedback();
  for(const key of ['settings','tasks','help']){const active=key===name;el('tab-'+key).setAttribute('aria-selected',String(active));el('tab-'+key).tabIndex=active?0:-1;el('panel-'+key).hidden=!active;}
@@ -337,8 +541,19 @@ el('settings').addEventListener('submit',async event=>{
  if(!el('settings').reportValidity()){setStatus(t('请检查输入范围：阈值 0.01–99%，等待 1–60 分钟，间隔 30–3600 秒。'),'error');return;}
  const patch=changes();if(!Object.keys(patch).length)return;
  if('message'in patch&&!patch.message.trim()){setStatus(t('提示词不能为空。'),'error');el('message').focus();return;}
- busy=true;hideFeedback();controls();setStatus(t('正在保存…'));
- try{apply(unpack(await call('settings.update',{set:patch})));lastSavedAt=new Date().toLocaleTimeString(window.TaskResumeI18n.language,{hour12:false});setStatus(t('设置已保存 · ')+lastSavedAt,'success');feedback(t('设置已保存'),t('设置保存时间：{time}。与额度刷新时间无关。',{time:lastSavedAt}));}
+ monitorRevision++;busy=true;hideFeedback();controls();setStatus(t('正在保存…'));
+ try{
+  apply(unpack(await call('settings.update',{set:patch})));
+  if(liveQuota?.quota){
+   if(liveQuota.monitor&&('delayMinutes' in patch||patch.monitoringEnabled===false)){
+    liveQuota.monitor.scheduled=false;liveQuota.monitor.scheduledFor=null;
+   }
+   el('quota-note').textContent=quotaNote(liveQuota);
+  }
+  lastSavedAt=new Date().toLocaleTimeString(window.TaskResumeI18n.language,{hour12:false});
+  setStatus(t('设置已保存 · ')+lastSavedAt,'success');
+  feedback(t('设置已保存'),t('设置保存时间：{time}。与额度刷新时间无关。',{time:lastSavedAt}));
+ }
  catch(error){setStatus(t(error.message),'error');feedback(t('设置未保存'),t(error.message),'error');}
  finally{busy=false;controls();el('status-icon').setAttribute('href',el('status').dataset.tone==='error'?'#info':'#check');}
 });

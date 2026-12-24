@@ -4,6 +4,24 @@ $ErrorActionPreference = 'Stop'
 $sourceRoot = $PSScriptRoot
 $resolvedUserRoot = [IO.Path]::GetFullPath($UserRoot)
 $pluginHome = if ($CodexRoot) { [IO.Path]::GetFullPath($CodexRoot) } else { Join-Path $resolvedUserRoot '.codex' }
+# Resolve only the user's top-level Codex home junction. All changes and
+# rollback checks below remain anchored to its physical, local directory.
+if (-not $CodexRoot -and (Test-Path -LiteralPath $pluginHome -PathType Container)) {
+    $homeItem = Get-Item -LiteralPath $pluginHome -Force
+    if ($homeItem.LinkType -eq 'Junction') {
+        $targets = @($homeItem.Target)
+        if ($targets.Count -ne 1 -or $targets[0] -notmatch '^[A-Za-z]:\\') {
+            throw '无法核实 .codex 目录的本地目标，安装已停止。'
+        }
+        $physical = [IO.Path]::GetFullPath($targets[0]).TrimEnd('\')
+        if ($physical.Length -le 2) { throw '不能将磁盘根目录作为 Codex 目录。' }
+        $configFile = Assert-TaskPath -Path (Join-Path $physical 'config.toml') -Boundary $physical
+        if (-not (Test-Path -LiteralPath $configFile -PathType Leaf)) {
+            throw '未在 .codex 目录的实际位置找到 config.toml，安装已停止。'
+        }
+        $pluginHome = $physical
+    }
+}
 $pluginBase = Join-Path $pluginHome 'plugins'
 $pluginRoot = Join-Path $pluginBase 'task-resume-1.0.0'
 $marketPath = Join-Path $resolvedUserRoot '.agents\plugins\marketplace.json'
@@ -113,6 +131,7 @@ try {
             'ui\settings.html', 'ui\launcher.html', 'ui\translations.json', 'ui\manifest-en.json', 'server\i18n.py', 'server\monitor.py', 'skills\quota-resume\scripts\state.py',
             'skills\quota-resume\scripts\hook.py', 'skills\quota-resume\scripts\preferences.py',
             'skills\quota-resume\scripts\account_follow.py',
+            'skills\quota-resume\scripts\recovery_fast.py', 'skills\quota-resume\scripts\native_dispatch.js',
             'skills\quota-resume\scripts\recovery_schedule.py', 'skills\quota-resume\SKILL.md',
             'skills\quota-resume\scripts\runtime_paths.py',
             'skills\quota-resume\references\orchestration.md')) {
@@ -120,7 +139,7 @@ try {
         $expectedFile = Join-Path $pluginRoot $relative
         if (-not (Test-Path -LiteralPath $installedFile) -or
             (Get-FileHash -LiteralPath $installedFile -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $expectedFile -Algorithm SHA256).Hash) {
-            throw '客户端缓存没有更新为本包的管理界面，未清理旧版。请完全退出客户端后重试；版本号固定，不能仅凭 1.0 判断更新成功。'
+            throw "客户端缓存文件与安装包不一致，已停止更新。请完全退出客户端后重试。文件 $relative"
         }
     }
 } catch {
